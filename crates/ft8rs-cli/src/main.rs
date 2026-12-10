@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 
@@ -14,8 +15,9 @@ use ft8rs::input::{
 use ft8rs::stream::{DecodeProfile, StreamDecodeConfig};
 use ft8rs::SlotTimestamp;
 use ft8rs_engine::{
-    decode_soundcard_streaming_tagged, list_soundcards, InputChannel, SoundcardDecodeOptions,
-    SoundcardFormatInfo,
+    decode_flexradio_streaming_tagged, decode_soundcard_streaming_tagged, discover_flexradios,
+    list_soundcards, query_flexradio, FlexDecodeOptions, InputChannel, SoundcardDecodeOptions,
+    SoundcardFormatInfo, DEFAULT_FLEX_PORT,
 };
 
 use output::{Outputs, UdpConfig};
@@ -36,6 +38,8 @@ enum Command {
     File(FileArgs),
     /// List or monitor live audio input devices
     Monitor(MonitorArgs),
+    /// Connect directly to a FlexRadio over the network (SmartSDR DAX VITA-49) and decode FT8
+    Flex(FlexArgs),
     /// Show copyright, license, and attribution information
     License,
 }
@@ -151,6 +155,81 @@ struct MonitorArgs {
     udp_port: u16,
 }
 
+#[derive(Args)]
+struct FlexArgs {
+    /// Discover FlexRadios on the LAN and list connected stations and active slices.
+    #[arg(long, help_heading = "FlexRadio")]
+    list: bool,
+
+    /// FlexRadio IP address or hostname. Omit to auto-discover via UDP port 4992.
+    #[arg(long, help_heading = "FlexRadio")]
+    host: Option<String>,
+
+    /// SmartSDR TCP API port.
+    #[arg(long, default_value_t = DEFAULT_FLEX_PORT, help_heading = "FlexRadio")]
+    port: u16,
+
+    /// DAX RX channel (1..=8).
+    #[arg(
+        short = 'd',
+        long,
+        default_value_t = 1,
+        value_parser = clap::value_parser!(u8).range(1..=8),
+        help_heading = "FlexRadio"
+    )]
+    dax_channel: u8,
+
+    /// MultiFlex station name, client UUID, or handle to bind to.
+    #[arg(long, help_heading = "FlexRadio")]
+    station: Option<String>,
+
+    /// Standalone headless receive frequency in MHz (creates a temporary DIGU slice;
+    /// omit to share the active SmartSDR GUI station via MultiFlex).
+    #[arg(
+        long,
+        conflicts_with = "station",
+        value_name = "MHZ",
+        help_heading = "FlexRadio"
+    )]
+    freq: Option<f64>,
+
+    /// Antenna port used with --freq.
+    #[arg(long, default_value = "ANT1", help_heading = "FlexRadio")]
+    ant: String,
+
+    /// Input channel folding for stereo DAX packets: mono (default), left, right, or mix.
+    #[arg(long, default_value = "mono", help_heading = "Input")]
+    channel: String,
+
+    /// Local UDP bind address for receiving VITA-49 DAX audio packets.
+    #[arg(long, default_value = "0.0.0.0:0", help_heading = "FlexRadio")]
+    udp_bind: String,
+
+    #[command(flatten, next_help_heading = "Decode context")]
+    decode: DecodeArgs,
+
+    /// Stop after this many 15-second slots. Omit to keep listening.
+    #[arg(short = 'S', long, help_heading = "Input")]
+    slots: Option<NonZeroUsize>,
+
+    /// Send UDP decode reports in the compatible packet format.
+    #[arg(short = 'u', long, help_heading = "Output")]
+    udp: bool,
+
+    /// UDP report destination host.
+    #[arg(
+        short = 'o',
+        long,
+        default_value = "127.0.0.1",
+        help_heading = "Output"
+    )]
+    udp_host: String,
+
+    /// UDP report destination port.
+    #[arg(short = 'p', long, default_value_t = 2238, help_heading = "Output")]
+    udp_port: u16,
+}
+
 fn main() {
     if let Err(err) = run() {
         eprintln!("{err}");
@@ -164,6 +243,7 @@ fn run() -> Result<(), String> {
     match cli.command {
         Command::File(args) => run_file(args),
         Command::Monitor(args) => run_monitor(args),
+        Command::Flex(args) => run_flex(args),
         Command::License => stdout_result(output_cli::write_stdout(format_args!(
             "{}",
             ft8rs::about::notice(VERSION)
@@ -315,6 +395,122 @@ fn run_monitor_ls() -> io::Result<()> {
     Ok(())
 }
 
+fn run_flex(args: FlexArgs) -> Result<(), String> {
+    if args.list {
+        return stdout_result(run_flex_list(args.host.as_deref(), args.port));
+    }
+
+    let channel = InputChannel::parse(&args.channel).ok_or_else(|| {
+        format!(
+            "invalid --channel '{}': use mono, left, right, or mix",
+            args.channel
+        )
+    })?;
+    let udp = args.udp.then_some(UdpConfig {
+        host: args.udp_host,
+        port: args.udp_port,
+    });
+    let outputs = RefCell::new(Outputs::new(udp)?);
+    let mut config = stream_decode_config(&args.decode)?;
+    config.cooperative_realtime = true;
+    if config.profile == DecodeProfile::Dx {
+        config.dx_monitor_watchdog_ms = Some(DX_MONITOR_WATCHDOG_MS);
+    }
+
+    let result = decode_flexradio_streaming_tagged(
+        FlexDecodeOptions {
+            host: args.host,
+            port: args.port,
+            dax_channel: args.dax_channel,
+            station: args.station,
+            freq_mhz: args.freq,
+            ant: args.ant,
+            channel,
+            udp_bind: args.udp_bind,
+            config,
+            max_slots: args.slots.map(NonZeroUsize::get),
+        },
+        |timestamp, row| outputs.borrow_mut().on_decode(timestamp, row),
+        |timestamp, count| outputs.borrow_mut().on_slot_complete(timestamp, count),
+    );
+    outputs.into_inner().finish(result)
+}
+
+fn run_flex_list(host: Option<&str>, port: u16) -> io::Result<()> {
+    if let Some(host) = host {
+        let (clients, slices) = query_flexradio(host, port).map_err(io::Error::other)?;
+        output_cli::write_stdout(format_args!("FlexRadio {host}:{port}
+"))?;
+        write_flex_details(&clients, &slices)?;
+        return Ok(());
+    }
+
+    let radios = discover_flexradios(Duration::from_millis(2500)).map_err(io::Error::other)?;
+    if radios.is_empty() {
+        return output_cli::write_stdout(format_args!(
+            "No FlexRadio discovered on UDP port {DEFAULT_FLEX_PORT}.
+"
+        ));
+    }
+
+    for radio in radios {
+        output_cli::write_stdout(format_args!(
+            "{} '{}' callsign={} serial={} version={} ip={}:{} status={}
+",
+            radio.model,
+            radio.nickname,
+            radio.callsign,
+            radio.serial,
+            radio.version,
+            radio.ip,
+            radio.port,
+            radio.status
+        ))?;
+        match query_flexradio(&radio.ip, radio.port) {
+            Ok((clients, slices)) => write_flex_details(&clients, &slices)?,
+            Err(err) => output_cli::write_stdout(format_args!("  (query failed: {err})
+"))?,
+        }
+    }
+    Ok(())
+}
+
+fn write_flex_details(
+    clients: &[ft8rs_engine::FlexClientInfo],
+    slices: &[ft8rs_engine::FlexSliceInfo],
+) -> io::Result<()> {
+    if clients.is_empty() {
+        output_cli::write_stdout(format_args!("  Stations: (none)
+"))?;
+    } else {
+        for client in clients {
+            output_cli::write_stdout(format_args!(
+                "  Station: '{}' program={} handle={} client_id={}
+",
+                client.station, client.program, client.handle, client.client_id
+            ))?;
+        }
+    }
+    if slices.is_empty() {
+        output_cli::write_stdout(format_args!("  Slices:   (none)
+"))?;
+    } else {
+        for slice in slices {
+            output_cli::write_stdout(format_args!(
+                "  Slice {}: letter={} freq={} MHz mode={} dax={} owner={}
+",
+                slice.index,
+                slice.letter,
+                slice.freq_mhz,
+                slice.mode,
+                slice.dax,
+                slice.client_handle
+            ))?;
+        }
+    }
+    Ok(())
+}
+
 fn format_soundcard_format(format: &SoundcardFormatInfo) -> String {
     format!(
         "{}ch/{}Hz/{}",
@@ -325,6 +521,38 @@ fn format_soundcard_format(format: &SoundcardFormatInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flex_cli_validates_arguments() {
+        assert!(Cli::try_parse_from(["ft8rs-cli", "flex", "--list"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "ft8rs-cli",
+            "flex",
+            "--host",
+            "10.20.21.11",
+            "--dax-channel",
+            "1",
+            "--slots",
+            "2",
+        ])
+        .is_ok());
+        assert!(
+            Cli::try_parse_from(["ft8rs-cli", "flex", "--dax-channel", "0"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["ft8rs-cli", "flex", "--dax-channel", "9"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["ft8rs-cli", "flex", "--slots", "0"]).is_err());
+        assert!(Cli::try_parse_from([
+            "ft8rs-cli",
+            "flex",
+            "--freq",
+            "14.074",
+            "--station",
+            "BY5HB-M2",
+        ])
+        .is_err());
+    }
 
     #[test]
     fn monitor_rejects_zero_slots() {

@@ -6,6 +6,7 @@
 
 pub mod engine;
 mod events;
+pub mod flexradio;
 pub mod protocol;
 pub mod reconfig;
 pub mod report;
@@ -19,4 +20,9 @@ pub use engine::EngineHandle;
 pub use soundcard::{
     decode_soundcard_streaming_decodes, decode_soundcard_streaming_tagged, list_soundcards,
     InputChannel, SoundcardDecodeOptions, SoundcardDeviceInfo, SoundcardFormatInfo,
+};
+
+pub use flexradio::{
+    decode_flexradio_streaming_tagged, discover_flexradios, query_flexradio, FlexClientInfo,
+    FlexDecodeOptions, FlexRadioInfo, FlexSliceInfo, DEFAULT_FLEX_PORT,
 };

@@ -41,8 +41,8 @@ where
 
 pub fn decode_soundcard_streaming_tagged<F, G>(
     options: SoundcardDecodeOptions,
-    mut on_decode: F,
-    mut on_slot_complete: G,
+    on_decode: F,
+    on_slot_complete: G,
 ) -> Result<(), String>
 where
     F: FnMut(SlotTimestamp, &StreamDecodedWithProvenance) -> Result<(), String>,
@@ -51,11 +51,35 @@ where
     if options.max_slots == Some(0) {
         return Err("max_slots must be at least 1".to_owned());
     }
+    let capture = start_input_stream(options.device.as_deref(), options.channel)?;
+    decode_capture_streaming_tagged(
+        capture,
+        options.config,
+        options.max_slots,
+        on_decode,
+        on_slot_complete,
+    )
+}
+
+pub(crate) fn decode_capture_streaming_tagged<S, F, G>(
+    capture: AudioCapture<S>,
+    config: StreamDecodeConfig,
+    max_slots: Option<usize>,
+    mut on_decode: F,
+    mut on_slot_complete: G,
+) -> Result<(), String>
+where
+    F: FnMut(SlotTimestamp, &StreamDecodedWithProvenance) -> Result<(), String>,
+    G: FnMut(SlotTimestamp, usize) -> Result<(), String>,
+{
+    if max_slots == Some(0) {
+        return Err("max_slots must be at least 1".to_owned());
+    }
     let AudioCapture {
         stream, rx, format, ..
-    } = start_input_stream(options.device.as_deref(), options.channel)?;
+    } = capture;
     let sample_rate = format.sample_rate;
-    let (cmd_tx, event_rx) = start_decode_worker(options.config);
+    let (cmd_tx, event_rx) = start_decode_worker(config);
 
     // Feed each callback on the original UTC grid. If decoding falls behind,
     // fail explicitly rather than accumulate stale audio or skip partial stages.
@@ -82,7 +106,7 @@ where
         }
         if out.completed.is_some() {
             slots_done += 1;
-            if options.max_slots.is_some_and(|max| slots_done >= max) {
+            if max_slots.is_some_and(|max| slots_done >= max) {
                 break;
             }
         }

@@ -15,3 +15,9 @@ AGENTS.md
 CLAUDE.md
 /FUTURE.md
 /.future/
+
+# Web UI runtime config & Python bytecode
+web/config.json
+web/config.json.tmp
+web/__pycache__/
+*.pyc

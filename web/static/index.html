@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ft8.rs · FlexRadio 6400 FT8 解码控制台</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-dot" id="status-dot"></span>
+        <span class="brand-title">ft8.rs</span>
+        <span class="brand-sub">FlexRadio 6400</span>
+      </div>
+      <nav class="tabs" role="tablist">
+        <button type="button" class="tab active" data-tab="decodes">实时解码</button>
+        <button type="button" class="tab" data-tab="config">配置页面</button>
+      </nav>
+    </div>
+
+    <div class="topbar-center">
+      <div class="utc-box">
+        <span class="utc-label">UTC</span>
+        <span class="utc-clock" id="utc-clock">--:--:--</span>
+        <div class="slot-progress-wrap" title="15秒 FT8 周期进度">
+          <div class="slot-progress-bar" id="slot-progress-bar"></div>
+        </div>
+        <span class="slot-sec" id="slot-sec">--s</span>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <span class="badge badge-muted" id="status-badge">连接中...</span>
+      <span class="badge badge-info" id="radio-badge">未连接电台</span>
+      <span class="badge badge-muted" id="pskr-badge">PSK: 未启用</span>
+      <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-pskr-flush">立即上传 PSK</button>
+      <div class="btn-group">
+        <button type="button" class="btn btn-primary btn-sm" id="btn-start">启动</button>
+        <button type="button" class="btn btn-danger btn-sm" id="btn-stop">停止</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-restart">重启</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="alert alert-error hidden" id="global-error"></div>
+
+    <!-- 实时解码视图 -->
+    <section id="view-decodes" class="view active">
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-label">本周期 / 上周期解码</div>
+          <div class="stat-value"><span id="stat-cur-slot">0</span> <span class="stat-sep">/</span> <span id="stat-last-slot">0</span></div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">累计解码</div>
+          <div class="stat-value" id="stat-total">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">已完成周期</div>
+          <div class="stat-value" id="stat-slots">0</div>
+        </div>
+        <div class="stat-card stat-card-wide">
+          <div class="stat-label">当前电台 / 频率 / DAX</div>
+          <div class="stat-value stat-value-sm" id="stat-radio">等待连接 FlexRadio...</div>
+        </div>
+      </div>
+
+      <div class="panel band-panel">
+        <div class="panel-header">
+          <span class="panel-title">频段活动分布 (0 – 3000 Hz)</span>
+          <span class="panel-hint" id="band-hint">按当前/最近周期信号 SNR 着色</span>
+        </div>
+        <canvas id="band-canvas" height="56"></canvas>
+      </div>
+
+      <div class="panel">
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <input type="text" id="filter-text" class="input input-search" placeholder="筛选呼号 / 国家 / 网格 / 内容 (如 CQ, 日本, Japan, PM01)...">
+            <label class="toggle-chip">
+              <input type="checkbox" id="filter-cq">
+              <span>仅看 CQ</span>
+            </label>
+            <label class="toggle-chip">
+              <input type="checkbox" id="auto-scroll" checked>
+              <span>自动滚屏</span>
+            </label>
+          </div>
+          <div class="toolbar-right">
+            <span class="filter-count" id="filter-count">0 条</span>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-export">导出日志 (.txt)</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-clear">清空</button>
+          </div>
+        </div>
+
+        <div class="table-wrap" id="decode-scroll">
+          <table class="decode-table">
+            <thead>
+              <tr>
+                <th class="col-utc">UTC</th>
+                <th class="col-snr">dB</th>
+                <th class="col-dt">DT</th>
+                <th class="col-freq">频率 (Hz)</th>
+                <th class="col-msg">解码消息</th>
+                <th class="col-country">国家/地区</th>
+                <th class="col-tag">标记</th>
+              </tr>
+            </thead>
+            <tbody id="decode-tbody">
+              <tr class="empty-row">
+                <td colspan="7">正在等待下一个 15 秒 FT8 解码周期...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <details class="panel log-panel" id="log-details">
+        <summary class="panel-header log-summary">
+          <span class="panel-title">运行日志与连接详情</span>
+          <span class="panel-hint" id="log-count">0 条</span>
+        </summary>
+        <div class="log-body">
+          <div class="cmd-preview" id="active-cmd"></div>
+          <pre class="log-pre" id="log-pre"></pre>
+        </div>
+      </details>
+    </section>
+
+    <!-- 配置页面视图 -->
+    <section id="view-config" class="view">
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <div class="panel-title">局域网 FlexRadio 扫描</div>
+            <div class="panel-hint">自动监听 UDP 4992 广播，或输入指定 IP 查询在线站点与 DAX 通道</div>
+          </div>
+          <div class="discover-actions">
+            <input type="text" id="discover-host" class="input input-sm" placeholder="可选：指定电台 IP">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-discover">扫描电台</button>
+          </div>
+        </div>
+        <div id="discover-results" class="discover-results">
+          <div class="discover-empty">点击「扫描电台」发现局域网内的 FLEX-6400 及在线 Slice。</div>
+        </div>
+      </div>
+
+      <form id="config-form" class="config-grid">
+        <div class="panel">
+          <div class="panel-header">
+            <span class="panel-title">FlexRadio 网络连接</span>
+          </div>
+          <div class="form-grid">
+            <div class="form-field form-field-full">
+              <label>工作模式</label>
+              <div class="radio-group">
+                <label class="radio-card">
+                  <input type="radio" name="mode" value="multiflex" checked>
+                  <span>MultiFlex 共享（共存 SmartSDR GUI，不打断当前操作）</span>
+                </label>
+                <label class="radio-card">
+                  <input type="radio" name="mode" value="standalone">
+                  <span>独立无头模式（无需 GUI，自动创建临时 DIGU Slice）</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="form-field">
+              <label for="cfg-host">电台 IP / 主机名</label>
+              <input type="text" id="cfg-host" name="host" class="input" placeholder="留空则 UDP 4992 自动发现">
+            </div>
+
+            <div class="form-field">
+              <label for="cfg-port">SmartSDR TCP 端口</label>
+              <input type="number" id="cfg-port" name="port" class="input" min="1" max="65535" value="4992">
+            </div>
+
+            <div class="form-field">
+              <label for="cfg-dax">DAX RX 通道 (1–8)</label>
+              <select id="cfg-dax" name="dax_channel" class="input">
+                <option value="1">DAX 1</option>
+                <option value="2">DAX 2</option>
+                <option value="3">DAX 3</option>
+                <option value="4">DAX 4</option>
+                <option value="5">DAX 5</option>
+                <option value="6">DAX 6</option>
+                <option value="7">DAX 7</option>
+                <option value="8">DAX 8</option>
+              </select>
+            </div>
+
+            <div class="form-field" id="field-station">
+              <label for="cfg-station">绑定站点名称 (--station)</label>
+              <input type="text" id="cfg-station" name="station" class="input" placeholder="留空自动匹配拥有该 DAX 的站点">
+            </div>
+
+            <div class="form-field hidden" id="field-freq">
+              <label for="cfg-freq">独立接收频率 (MHz)</label>
+              <input type="text" id="cfg-freq" name="freq_mhz" class="input" placeholder="如 14.074 或 21.074">
+            </div>
+
+            <div class="form-field hidden" id="field-ant">
+              <label for="cfg-ant">天线端口 (--ant)</label>
+              <input type="text" id="cfg-ant" name="ant" class="input" value="ANT1" placeholder="ANT1">
+            </div>
+
+            <div class="form-field">
+              <label for="cfg-channel">立体声 DAX 声道处理</label>
+              <select id="cfg-channel" name="channel" class="input">
+                <option value="mono">mono（默认，取左声道/单声道）</option>
+                <option value="left">left（左声道）</option>
+                <option value="right">right（右声道）</option>
+                <option value="mix">mix（左右混合平均）</option>
+              </select>
+            </div>
+
+            <div class="form-field">
+              <label for="cfg-udp-bind">本地 VITA-49 UDP 绑定地址</label>
+              <input type="text" id="cfg-udp-bind" name="udp_bind" class="input" value="0.0.0.0:0">
+            </div>
+
+            <div class="form-field form-field-full">
+              <label class="checkbox-row">
+                <input type="checkbox" id="cfg-auto-start" name="auto_start" checked>
+                <span>服务启动时自动开始解码（断线后自动重连）</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <span class="panel-title">FT8 解码参数</span>
+          </div>
+          <div class="form-grid">
+            <div class="form-field">
+              <label for="cfg-profile">解码引擎 Profile</label>
+              <select id="cfg-profile" name="profile" class="input">
+                <option value="wsjtx">wsjtx（标准 WSJT-X 路径）</option>
+                <option value="wsjtx-plus">wsjtx-plus（增强恢复与候选重试）</option>
+                <option value="jtdx">jtdx（JTDX 独立路径）</option>
+                <option value="hybrid">hybrid（WSJT-X+ 与 JTDX 双路联合）</option>
+                <option value="dx">dx（定向追踪目标呼号）</option>
+              </select>
+            </div>
+
+            <div class="form-field">
+              <label for="cfg-rx-freq">RX 中心频偏 (Hz)</label>
+              <input type="number" id="cfg-rx-freq" name="rx_frequency" class="input" placeholder="可选，如 1500">
+            </div>
+
+            <div class="form-field">
+              <label for="cfg-my-call">己方呼号 (--my-call)</label>
+              <input type="text" id="cfg-my-call" name="my_call" class="input" placeholder="用于 AP 解码与界面高亮">
+            </div>
+
+            <div class="form-field">
+              <label for="cfg-my-grid">己方网格 (--my-grid)</label>
+              <input type="text" id="cfg-my-grid" name="my_grid" class="input" placeholder="如 PM01">
+            </div>
+
+            <div class="form-field">
+              <label for="cfg-his-call">目标呼号 (--his-call)</label>
+              <input type="text" id="cfg-his-call" name="his_call" class="input" placeholder="dx 模式必填">
+            </div>
+
+            <div class="form-field">
+              <label for="cfg-his-grid">目标网格 (--his-grid)</label>
+              <input type="text" id="cfg-his-grid" name="his_grid" class="input" placeholder="可选">
+            </div>
+
+            <div class="form-field">
+              <label for="cfg-low">最低解码频率 (Hz)</label>
+              <input type="number" id="cfg-low" name="low" class="input" placeholder="默认 100">
+            </div>
+
+            <div class="form-field">
+              <label for="cfg-high">最高解码频率 (Hz)</label>
+              <input type="number" id="cfg-high" name="high" class="input" placeholder="默认 4000">
+            </div>
+
+            <div class="form-field">
+              <label for="cfg-jtdx-threads">JTDX 逻辑分区 (--jtdx-threads)</label>
+              <input type="number" id="cfg-jtdx-threads" name="jtdx_threads" class="input" min="0" max="24" placeholder="默认 1，0 为自动">
+            </div>
+
+            <div class="form-field form-field-full checkbox-grid">
+              <label class="checkbox-row">
+                <input type="checkbox" id="cfg-swl" name="swl">
+                <span>启用 JTDX SWL 模式 (--swl)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="cfg-nagain" name="nagain">
+                <span>启用 JTDX 深度解码 (--nagain)</span>
+              </label>
+              <label class="checkbox-row" id="wrap-hybrid-exp">
+                <input type="checkbox" id="cfg-hybrid-exp" name="hybrid_experiment">
+                <span>启用 Hybrid 实验弱信号分支 (--hybrid-experiment)</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel config-span-full">
+          <div class="panel-header">
+            <span class="panel-title">WSJT-X 兼容 UDP 转发</span>
+          </div>
+          <div class="form-grid form-grid-3">
+            <div class="form-field">
+              <label class="checkbox-row checkbox-inline">
+                <input type="checkbox" id="cfg-udp" name="udp">
+                <span>开启解码结果 UDP 转发 (--udp)</span>
+              </label>
+            </div>
+            <div class="form-field">
+              <label for="cfg-udp-host">UDP 目标主机</label>
+              <input type="text" id="cfg-udp-host" name="udp_host" class="input" value="127.0.0.1">
+            </div>
+            <div class="form-field">
+              <label for="cfg-udp-port">UDP 目标端口</label>
+              <input type="number" id="cfg-udp-port" name="udp_port" class="input" min="1" max="65535" value="2238">
+            </div>
+          </div>
+        </div>
+
+        <div class="panel config-span-full">
+          <div class="panel-header">
+            <div>
+              <span class="panel-title">PSKReporter 自动上报（IPFIX UDP）</span>
+              <div class="panel-hint">自动读取 FlexRadio 实时频率 + FT8 音频偏移，5 分钟去重批量上报至 report.pskreporter.info:4739；修改 PSK 配置点「仅保存配置」即可立即生效，无需重启解码。</div>
+            </div>
+          </div>
+          <div class="form-grid form-grid-4">
+            <div class="form-field form-field-full">
+              <label class="checkbox-row">
+                <input type="checkbox" id="cfg-pskr-enabled" name="pskr_enabled">
+                <span>启用 PSKReporter 自动上报</span>
+              </label>
+            </div>
+            <div class="form-field">
+              <label for="cfg-pskr-call">接收台呼号</label>
+              <input type="text" id="cfg-pskr-call" name="pskr_callsign" class="input" placeholder="必填，如 BY5HB">
+            </div>
+            <div class="form-field">
+              <label for="cfg-pskr-grid">接收台网格</label>
+              <input type="text" id="cfg-pskr-grid" name="pskr_locator" class="input" placeholder="必填，4或6位如 PM01">
+            </div>
+            <div class="form-field">
+              <label for="cfg-pskr-ant">天线描述（可选）</label>
+              <input type="text" id="cfg-pskr-ant" name="pskr_antenna" class="input" placeholder="如 3-el Yagi / Dipole">
+            </div>
+            <div class="form-field">
+              <label for="cfg-pskr-interval">上报批次间隔（秒）</label>
+              <input type="number" id="cfg-pskr-interval" name="pskr_interval_sec" class="input" min="60" max="900" value="300">
+            </div>
+            <div class="form-field">
+              <label for="cfg-pskr-host">上报服务器主机</label>
+              <input type="text" id="cfg-pskr-host" name="pskr_host" class="input" value="report.pskreporter.info">
+            </div>
+            <div class="form-field">
+              <label for="cfg-pskr-port">上报 UDP 端口</label>
+              <input type="number" id="cfg-pskr-port" name="pskr_port" class="input" min="1" max="65535" value="4739">
+            </div>
+            <div class="form-field">
+              <label for="cfg-pskr-fallback">备用中心频率 MHz（可选）</label>
+              <input type="text" id="cfg-pskr-fallback" name="pskr_fallback_freq_mhz" class="input" placeholder="连接 FlexRadio 时自动读取">
+            </div>
+          </div>
+
+          <div class="alert alert-error hidden" id="config-error"></div>
+
+          <div class="save-bar">
+            <button type="submit" class="btn btn-primary" id="btn-save-apply">保存并应用（重启解码）</button>
+            <button type="button" class="btn btn-ghost" id="btn-save-only">仅保存配置</button>
+            <button type="button" class="btn btn-ghost" id="btn-reset-form">还原为当前生效配置</button>
+          </div>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <div class="toast-container" id="toast-container"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
+

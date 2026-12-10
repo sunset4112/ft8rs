@@ -28,7 +28,7 @@ pub(crate) struct AudioCapture<S = cpal::Stream> {
 }
 
 #[derive(Default)]
-struct CaptureHealth {
+pub(crate) struct CaptureHealth {
     error: OnceLock<String>,
     dropped_blocks: AtomicU64,
     xruns: AtomicU64,
@@ -43,6 +43,26 @@ pub(crate) enum CaptureRecvError {
 pub(crate) struct AudioInbox {
     samples: Receiver<AudioChunk>,
     health: Arc<CaptureHealth>,
+}
+
+pub(crate) fn new_audio_inbox(
+    cap: usize,
+) -> (SyncSender<AudioChunk>, Arc<CaptureHealth>, AudioInbox) {
+    let (tx, samples) = mpsc::sync_channel(cap);
+    let health = Arc::new(CaptureHealth::default());
+    let inbox = AudioInbox {
+        samples,
+        health: Arc::clone(&health),
+    };
+    (tx, health, inbox)
+}
+
+pub(crate) fn set_capture_error(error: impl std::fmt::Display, health: &CaptureHealth) {
+    let _ = health.error.set(error.to_string());
+}
+
+pub(crate) fn record_dropped_block(health: &CaptureHealth) {
+    health.dropped_blocks.fetch_add(1, Ordering::Release);
 }
 
 impl AudioInbox {
@@ -410,9 +430,7 @@ fn report_capture_error(err: cpal::Error, health: &CaptureHealth) {
     if err.kind() == cpal::ErrorKind::Xrun {
         health.xruns.fetch_add(1, Ordering::Relaxed);
     } else {
-        let _ = health
-            .error
-            .set(format!("Soundcard input stream error: {err}"));
+        set_capture_error(format!("Soundcard input stream error: {err}"), health);
     }
 }
 
