@@ -33,6 +33,8 @@ const PACKET_CLASS_DAX_REDUCED_BW: u16 = 0x0123;
 const STREAM_ID_DISCOVERY: u32 = 0x0000_0800;
 
 const FLEX_CAPTURE_QUEUE_CAP: usize = 1024;
+const REORDER_WINDOW_PKTS: u8 = 6;
+const STALE_RESYNC_THRESHOLD: u8 = 4;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(2500);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_CMD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -498,6 +500,82 @@ fn spawn_tcp_monitor_thread(
     })
 }
 
+struct VitaReorderBuffer {
+    next_seq: Option<u8>,
+    slots: [Option<DecodedAudioPacket>; 16],
+    last_frame_len: usize,
+    stale_run: u8,
+}
+
+impl VitaReorderBuffer {
+    fn new() -> Self {
+        Self {
+            next_seq: None,
+            slots: [const { None }; 16],
+            last_frame_len: 0,
+            stale_run: 0,
+        }
+    }
+
+    fn push(&mut self, pkt: DecodedAudioPacket) -> Vec<DecodedAudioPacket> {
+        if pkt.samples.is_empty() {
+            return Vec::new();
+        }
+        self.last_frame_len = pkt.samples.len();
+        let seq = pkt.pkt_count & 0x0F;
+
+        let Some(mut expected) = self.next_seq else {
+            self.next_seq = Some((seq + 1) & 0x0F);
+            self.stale_run = 0;
+            return vec![pkt];
+        };
+
+        let mut out = Vec::new();
+        let delta = seq.wrapping_sub(expected) & 0x0F;
+
+        if delta == 0 {
+            self.stale_run = 0;
+            out.push(pkt);
+            expected = (expected + 1) & 0x0F;
+            while let Some(buffered) = self.slots[expected as usize].take() {
+                out.push(buffered);
+                expected = (expected + 1) & 0x0F;
+            }
+            self.next_seq = Some(expected);
+        } else if delta <= 7 {
+            self.stale_run = 0;
+            self.slots[seq as usize] = Some(pkt);
+            while (seq.wrapping_sub(expected) & 0x0F) >= REORDER_WINDOW_PKTS {
+                if let Some(buffered) = self.slots[expected as usize].take() {
+                    out.push(buffered);
+                } else {
+                    out.push(DecodedAudioPacket {
+                        pkt_count: expected,
+                        samples: vec![0.0; self.last_frame_len],
+                        channel_peaks: vec![0.0],
+                    });
+                }
+                expected = (expected + 1) & 0x0F;
+            }
+            while let Some(buffered) = self.slots[expected as usize].take() {
+                out.push(buffered);
+                expected = (expected + 1) & 0x0F;
+            }
+            self.next_seq = Some(expected);
+        } else {
+            self.stale_run = self.stale_run.saturating_add(1);
+            if self.stale_run >= STALE_RESYNC_THRESHOLD {
+                self.slots = [const { None }; 16];
+                self.stale_run = 0;
+                self.next_seq = Some((seq + 1) & 0x0F);
+                out.push(pkt);
+            }
+        }
+
+        out
+    }
+}
+
 fn spawn_udp_audio_thread(
     udp: UdpSocket,
     stream_id: u32,
@@ -508,7 +586,7 @@ fn spawn_udp_audio_thread(
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut buf = [0u8; 4096];
-        let mut last_pkt_count: Option<u8> = None;
+        let mut reorder = VitaReorderBuffer::new();
 
         while !stop.load(Ordering::Acquire) {
             let n = match udp.recv(&mut buf) {
@@ -529,36 +607,21 @@ fn spawn_udp_audio_thread(
                 }
             };
 
-            let Some(mut decoded) = parse_vita49_dax_audio(&buf[..n], stream_id, channel) else {
+            let Some(decoded) = parse_vita49_dax_audio(&buf[..n], stream_id, channel) else {
                 continue;
             };
-            if decoded.samples.is_empty() {
-                continue;
-            }
 
-            // Preserve sample-grid phase if a few UDP frames drop in transit.
-            if let Some(prev) = last_pkt_count {
-                let expected = (prev + 1) & 0x0F;
-                let missed = decoded.pkt_count.wrapping_sub(expected) & 0x0F;
-                if (1..=8).contains(&missed) {
-                    let gap = missed as usize * decoded.samples.len();
-                    let mut padded = Vec::with_capacity(gap + decoded.samples.len());
-                    padded.resize(gap, 0.0);
-                    padded.extend_from_slice(&decoded.samples);
-                    decoded.samples = padded;
+            for ready in reorder.push(decoded) {
+                let chunk = AudioChunk {
+                    samples: ready.samples,
+                    capture_ms: capture_now_ms(),
+                    captured_at: Instant::now(),
+                    channel_peaks: ready.channel_peaks,
+                    xruns: 0,
+                };
+                if tx.try_send(chunk).is_err() {
+                    record_dropped_block(&health);
                 }
-            }
-            last_pkt_count = Some(decoded.pkt_count);
-
-            let chunk = AudioChunk {
-                samples: decoded.samples,
-                capture_ms: capture_now_ms(),
-                captured_at: Instant::now(),
-                channel_peaks: decoded.channel_peaks,
-                xruns: 0,
-            };
-            if tx.try_send(chunk).is_err() {
-                record_dropped_block(&health);
             }
         }
     })
@@ -1359,6 +1422,88 @@ mod tests {
         let removed = apply_slice_update(&mut map, "slice 0 in_use=0").unwrap();
         assert!(!removed.in_use);
         assert!(map.is_empty());
+    }
+
+    fn fake_audio_pkt(pkt_count: u8, marker: f32) -> DecodedAudioPacket {
+        DecodedAudioPacket {
+            pkt_count,
+            samples: vec![marker, marker],
+            channel_peaks: vec![marker.abs()],
+        }
+    }
+
+    #[test]
+    fn vita_reorder_fixes_out_of_order_and_wraparound() {
+        let mut buf = VitaReorderBuffer::new();
+        let mut emitted = Vec::new();
+        for seq in [0u8, 1, 3, 2, 4] {
+            for p in buf.push(fake_audio_pkt(seq, f32::from(seq) + 1.0)) {
+                emitted.push((p.pkt_count, p.samples[0]));
+            }
+        }
+        assert_eq!(
+            emitted,
+            vec![(0, 1.0), (1, 2.0), (2, 3.0), (3, 4.0), (4, 5.0)]
+        );
+
+        let mut wrap = VitaReorderBuffer::new();
+        let mut wrap_out = Vec::new();
+        for seq in [14u8, 15, 1, 0, 2] {
+            for p in wrap.push(fake_audio_pkt(seq, f32::from(seq) + 1.0)) {
+                wrap_out.push((p.pkt_count, p.samples[0]));
+            }
+        }
+        assert_eq!(
+            wrap_out,
+            vec![(14, 15.0), (15, 16.0), (0, 1.0), (1, 2.0), (2, 3.0)]
+        );
+    }
+
+    #[test]
+    fn vita_reorder_drops_duplicates_and_fills_confirmed_loss() {
+        let mut dedup = VitaReorderBuffer::new();
+        let mut dedup_out = Vec::new();
+        for seq in [0u8, 1, 1, 2] {
+            for p in dedup.push(fake_audio_pkt(seq, f32::from(seq) + 1.0)) {
+                dedup_out.push((p.pkt_count, p.samples[0]));
+            }
+        }
+        assert_eq!(dedup_out, vec![(0, 1.0), (1, 2.0), (2, 3.0)]);
+
+        let mut loss = VitaReorderBuffer::new();
+        let mut loss_out = Vec::new();
+        for seq in [0u8, 1, 3, 4, 5, 6, 7, 8, 2] {
+            for p in loss.push(fake_audio_pkt(seq, f32::from(seq) + 1.0)) {
+                loss_out.push((p.pkt_count, p.samples[0]));
+            }
+        }
+        assert_eq!(
+            loss_out,
+            vec![
+                (0, 1.0),
+                (1, 2.0),
+                (2, 0.0),
+                (3, 4.0),
+                (4, 5.0),
+                (5, 6.0),
+                (6, 7.0),
+                (7, 8.0),
+                (8, 9.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn vita_reorder_resyncs_after_large_burst_gap() {
+        let mut buf = VitaReorderBuffer::new();
+        assert_eq!(buf.push(fake_audio_pkt(0, 1.0)).len(), 1);
+        assert_eq!(buf.push(fake_audio_pkt(10, 11.0)).len(), 0);
+        assert_eq!(buf.push(fake_audio_pkt(11, 12.0)).len(), 0);
+        assert_eq!(buf.push(fake_audio_pkt(12, 13.0)).len(), 0);
+        let resynced = buf.push(fake_audio_pkt(13, 14.0));
+        assert_eq!(resynced.len(), 1);
+        assert_eq!((resynced[0].pkt_count, resynced[0].samples[0]), (13, 14.0));
+        assert_eq!(buf.push(fake_audio_pkt(14, 15.0)).len(), 1);
     }
 }
 
