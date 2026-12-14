@@ -25,6 +25,14 @@
     btnStop: document.getElementById("btn-stop"),
     btnRestart: document.getElementById("btn-restart"),
 
+    bandBtns: Array.from(document.querySelectorAll(".band-btn")),
+    quickFreqInput: document.getElementById("quick-freq-input"),
+    btnQuickTune: document.getElementById("btn-quick-tune"),
+    quickRadioMode: document.getElementById("quick-radio-mode"),
+    quickProfile: document.getElementById("quick-profile"),
+    quickHybridExp: document.getElementById("quick-hybrid-exp"),
+    wrapQuickHybridExp: document.getElementById("wrap-quick-hybrid-exp"),
+
     statCurSlot: document.getElementById("stat-cur-slot"),
     statLastSlot: document.getElementById("stat-last-slot"),
     statTotal: document.getElementById("stat-total"),
@@ -186,6 +194,45 @@
       el.pskrBadge.textContent = "PSK: 未启用";
       el.pskrBadge.title = "可在配置页面开启 PSKReporter 上报";
     }
+
+    syncQuickbar(status);
+  }
+
+  function syncQuickbar(status) {
+    const conn = status?.connection;
+    const freqNum = conn?.slice_freq_mhz ? Number.parseFloat(conn.slice_freq_mhz) : NaN;
+    el.bandBtns.forEach((btn) => {
+      const bf = Number.parseFloat(btn.dataset.freq || "");
+      const isMatch = Number.isFinite(freqNum) && Number.isFinite(bf) && Math.abs(freqNum - bf) < 0.002;
+      btn.classList.toggle("active", isMatch);
+    });
+
+    if (Number.isFinite(freqNum) && document.activeElement !== el.quickFreqInput) {
+      el.quickFreqInput.value = freqNum.toFixed(3);
+    }
+
+    const sliceMode = (conn?.slice_mode || "").trim().toUpperCase();
+    if (
+      sliceMode &&
+      document.activeElement !== el.quickRadioMode &&
+      Array.from(el.quickRadioMode.options).some((opt) => opt.value === sliceMode)
+    ) {
+      el.quickRadioMode.value = sliceMode;
+    }
+
+    const activeProfile = status?.profile || state.config?.profile || "wsjtx";
+    const activeHybridExp =
+      typeof status?.hybrid_experiment === "boolean"
+        ? status.hybrid_experiment
+        : Boolean(state.config?.hybrid_experiment);
+
+    if (document.activeElement !== el.quickProfile) {
+      el.quickProfile.value = activeProfile;
+    }
+    const isHybrid = activeProfile === "hybrid";
+    el.quickHybridExp.checked = isHybrid && activeHybridExp;
+    el.quickHybridExp.disabled = !isHybrid;
+    el.wrapQuickHybridExp.style.opacity = isHybrid ? "1" : "0.5";
   }
 
   function snrClass(snr) {
@@ -390,6 +437,7 @@
 
     el.configError.classList.add("hidden");
     syncFormVisibility();
+    syncQuickbar(state.status);
   }
 
   function readConfigForm() {
@@ -598,6 +646,142 @@
   el.btnStop.addEventListener("click", () => sendControl("stop"));
   el.btnRestart.addEventListener("click", () => sendControl("restart"));
 
+  function setRadioControlsDisabled(disabled) {
+    el.bandBtns.forEach((b) => {
+      b.disabled = disabled;
+    });
+    el.btnQuickTune.disabled = disabled;
+    el.quickRadioMode.disabled = disabled;
+  }
+
+  async function tuneRadio(freqMhz, mode = null) {
+    const num = Number.parseFloat(String(freqMhz).trim());
+    if (!Number.isFinite(num) || num < 0.03 || num > 60) {
+      toast("请输入有效频率 (0.03 – 60 MHz)", "err");
+      return;
+    }
+    setRadioControlsDisabled(true);
+    try {
+      const payload = { freq_mhz: num };
+      if (mode) payload.mode = mode;
+      const res = await fetch("/api/radio/tune", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast(data.error || "切换频率失败", "err");
+        return;
+      }
+      if (data.status) renderStatus(data.status);
+      toast(`已切换到 ${Number(data.result?.freq_mhz ?? num).toFixed(3)} MHz`);
+    } catch (err) {
+      toast(`切换频率失败: ${err.message}`, "err");
+    } finally {
+      setRadioControlsDisabled(false);
+    }
+  }
+
+  async function switchRadioMode(mode) {
+    const prevMode = state.status?.connection?.slice_mode || "DIGU";
+    setRadioControlsDisabled(true);
+    try {
+      const res = await fetch("/api/radio/mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast(data.error || "切换电台模式失败", "err");
+        el.quickRadioMode.value = prevMode;
+        return;
+      }
+      if (data.status) renderStatus(data.status);
+      toast(`电台模式已切换为 ${data.result?.mode || mode}`);
+    } catch (err) {
+      toast(`切换电台模式失败: ${err.message}`, "err");
+      el.quickRadioMode.value = prevMode;
+    } finally {
+      setRadioControlsDisabled(false);
+    }
+  }
+
+  async function switchDecodeProfile(profile, hybridExperiment) {
+    const baseCfg = state.config ? { ...state.config } : readConfigForm();
+    if (profile === "dx" && !String(baseCfg.his_call || "").trim()) {
+      syncQuickbar(state.status);
+      toast("dx 定向模式需要填写对方呼号 (his_call)，请先在配置页填写", "err");
+      document.querySelector('.tab[data-tab="config"]')?.click();
+      el.configForm.elements["his_call"]?.focus();
+      return;
+    }
+
+    const nextCfg = {
+      ...baseCfg,
+      profile,
+      hybrid_experiment: profile === "hybrid" ? Boolean(hybridExperiment) : false,
+    };
+
+    el.quickProfile.disabled = true;
+    el.quickHybridExp.disabled = true;
+    try {
+      const res = await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ apply: true, config: nextCfg }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast(data.error || "切换解码 Profile 失败", "err");
+        syncQuickbar(state.status);
+        return;
+      }
+      if (data.config) populateConfigForm(data.config);
+      if (data.status) renderStatus(data.status);
+      const expText = nextCfg.hybrid_experiment ? " + 实验增强" : "";
+      toast(`解码模式已切换为 ${profile}${expText}，正在重启解码进程`);
+    } catch (err) {
+      toast(`切换解码 Profile 失败: ${err.message}`, "err");
+      syncQuickbar(state.status);
+    } finally {
+      el.quickProfile.disabled = false;
+      syncQuickbar(state.status);
+    }
+  }
+
+  el.bandBtns.forEach((btn) => {
+    btn.addEventListener("click", () => tuneRadio(btn.dataset.freq));
+  });
+
+  el.btnQuickTune.addEventListener("click", () => {
+    tuneRadio(el.quickFreqInput.value);
+  });
+
+  el.quickFreqInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      tuneRadio(el.quickFreqInput.value);
+    }
+  });
+
+  el.quickRadioMode.addEventListener("change", () => {
+    switchRadioMode(el.quickRadioMode.value);
+  });
+
+  el.quickProfile.addEventListener("change", () => {
+    const nextProfile = el.quickProfile.value;
+    const nextExp = nextProfile === "hybrid" ? el.quickHybridExp.checked : false;
+    switchDecodeProfile(nextProfile, nextExp);
+  });
+
+  el.quickHybridExp.addEventListener("change", () => {
+    if (el.quickProfile.value === "hybrid") {
+      switchDecodeProfile("hybrid", el.quickHybridExp.checked);
+    }
+  });
+
   el.btnPskrFlush.addEventListener("click", async () => {
     el.btnPskrFlush.disabled = true;
     try {
@@ -703,4 +887,3 @@
 
   connectSSE();
 })();
-

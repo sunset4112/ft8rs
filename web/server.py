@@ -26,6 +26,13 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from dxcc import DxccLookup
+from flexcontrol import (
+    FlexControlError,
+    FlexValidationError,
+    normalize_freq_mhz,
+    normalize_radio_mode,
+    tune_flex_slice,
+)
 from pskreporter import PskReporterClient, extract_ft8_spot, is_valid_callsign, is_valid_grid
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -617,6 +624,63 @@ class DecoderManager:
     def flush_pskr(self) -> tuple[bool, int, str]:
         return self.pskr.flush_now()
 
+    def _control_flex_slice(
+        self, freq_mhz: Any = None, mode: Any = None
+    ) -> dict[str, Any]:
+        clean_freq = normalize_freq_mhz(freq_mhz) if freq_mhz is not None else None
+        clean_mode = (
+            normalize_radio_mode(mode)
+            if mode is not None and str(mode).strip() != ""
+            else None
+        )
+        if clean_freq is None and clean_mode is None:
+            raise FlexValidationError("请提供 freq_mhz 或 mode 参数")
+
+        with self._lock:
+            conn = dict(self._connection) if self._connection else {}
+            cfg = dict(self._config)
+
+        host = str(conn.get("host") or cfg.get("host") or "").strip()
+        port = int(conn.get("port") or cfg.get("port") or 4992)
+        dax_channel = int(conn.get("dax_channel") or cfg.get("dax_channel") or 1)
+        station = str(conn.get("station") or cfg.get("station") or "").strip()
+
+        result = tune_flex_slice(
+            host=host,
+            port=port,
+            dax_channel=dax_channel,
+            station=station,
+            freq_mhz=clean_freq,
+            mode=clean_mode,
+        )
+
+        with self._lock:
+            if self._connection is not None:
+                if result.get("freq_mhz") is not None:
+                    self._connection["slice_freq_mhz"] = f"{result['freq_mhz']:.6f}"
+                if result.get("mode"):
+                    self._connection["slice_mode"] = result["mode"]
+
+        parts: list[str] = []
+        if clean_freq is not None:
+            parts.append(f"频率 {clean_freq:.3f} MHz")
+        if clean_mode is not None:
+            parts.append(f"模式 {clean_mode}")
+        slice_desc = f"Slice {result.get('slice_letter') or result.get('slice_id')}"
+        self._append_log("system", f"电台快捷控制 ({slice_desc}): " + " / ".join(parts))
+        self._emit_status()
+        return result
+
+    def tune_radio(self, freq_mhz: Any, mode: Any = None) -> dict[str, Any]:
+        if freq_mhz is None or str(freq_mhz).strip() == "":
+            raise FlexValidationError("freq_mhz 不能为空")
+        return self._control_flex_slice(freq_mhz=freq_mhz, mode=mode)
+
+    def set_radio_mode(self, mode: Any) -> dict[str, Any]:
+        if mode is None or str(mode).strip() == "":
+            raise FlexValidationError("mode 不能为空")
+        return self._control_flex_slice(freq_mhz=None, mode=mode)
+
     def clear_decodes(self) -> None:
         with self._lock:
             self._decodes.clear()
@@ -751,6 +815,8 @@ class DecoderManager:
             "last_slot_count": self._last_slot_count,
             "server_utc": datetime.now(timezone.utc).strftime("%H:%M:%S"),
             "pskr": pskr_status,
+            "profile": self._config.get("profile", "wsjtx"),
+            "hybrid_experiment": bool(self._config.get("hybrid_experiment", False)),
         }
 
     def _emit_status(self) -> None:
@@ -1049,6 +1115,42 @@ def make_handler(manager: DecoderManager) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            if path == "/api/radio/tune":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                try:
+                    result = manager.tune_radio(body.get("freq_mhz"), body.get("mode"))
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "result": result, "status": manager.get_status()},
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except FlexControlError as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                return
+
+            if path == "/api/radio/mode":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                try:
+                    result = manager.set_radio_mode(body.get("mode"))
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "result": result, "status": manager.get_status()},
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except FlexControlError as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
         def _read_json_body(self) -> dict[str, Any] | None:
@@ -1172,4 +1274,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-

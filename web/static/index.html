@@ -49,6 +49,67 @@
 
     <!-- 实时解码视图 -->
     <section id="view-decodes" class="view active">
+      <div class="panel quickbar" id="quickbar">
+        <div class="quickbar-row">
+          <div class="quickbar-group quickbar-bands" aria-label="FT8 波段快捷切换">
+            <span class="quickbar-label">FT8 波段</span>
+            <div class="band-buttons" id="band-buttons">
+              <button type="button" class="btn btn-sm band-btn" data-band="160m" data-freq="1.840" title="1.840 MHz">160m</button>
+              <button type="button" class="btn btn-sm band-btn" data-band="80m" data-freq="3.573" title="3.573 MHz">80m</button>
+              <button type="button" class="btn btn-sm band-btn" data-band="60m" data-freq="5.357" title="5.357 MHz">60m</button>
+              <button type="button" class="btn btn-sm band-btn" data-band="40m" data-freq="7.074" title="7.074 MHz">40m</button>
+              <button type="button" class="btn btn-sm band-btn" data-band="30m" data-freq="10.136" title="10.136 MHz">30m</button>
+              <button type="button" class="btn btn-sm band-btn" data-band="20m" data-freq="14.074" title="14.074 MHz">20m</button>
+              <button type="button" class="btn btn-sm band-btn" data-band="17m" data-freq="18.100" title="18.100 MHz">17m</button>
+              <button type="button" class="btn btn-sm band-btn" data-band="15m" data-freq="21.074" title="21.074 MHz">15m</button>
+              <button type="button" class="btn btn-sm band-btn" data-band="12m" data-freq="24.915" title="24.915 MHz">12m</button>
+              <button type="button" class="btn btn-sm band-btn" data-band="10m" data-freq="28.074" title="28.074 MHz">10m</button>
+              <button type="button" class="btn btn-sm band-btn" data-band="6m" data-freq="50.313" title="50.313 MHz">6m</button>
+            </div>
+          </div>
+
+          <div class="quickbar-controls">
+            <div class="quickbar-group">
+              <label class="quickbar-label" for="quick-freq-input">频率 (MHz)</label>
+              <div class="quick-tune-wrap">
+                <input type="number" step="0.001" min="0.03" max="60" id="quick-freq-input" class="input input-sm quick-freq-input" placeholder="14.074">
+                <button type="button" class="btn btn-sm btn-primary" id="btn-quick-tune">调谐</button>
+              </div>
+            </div>
+
+            <div class="quickbar-group">
+              <label class="quickbar-label" for="quick-radio-mode">电台模式</label>
+              <select id="quick-radio-mode" class="input input-sm quick-select">
+                <option value="DIGU">DIGU</option>
+                <option value="USB">USB</option>
+                <option value="LSB">LSB</option>
+                <option value="DIGL">DIGL</option>
+                <option value="CW">CW</option>
+                <option value="AM">AM</option>
+                <option value="FM">FM</option>
+              </select>
+            </div>
+
+            <div class="quickbar-group">
+              <label class="quickbar-label" for="quick-profile">解码模式</label>
+              <div class="quick-profile-wrap">
+                <select id="quick-profile" class="input input-sm quick-select">
+                  <option value="wsjtx">wsjtx (标准)</option>
+                  <option value="wsjtx-plus">wsjtx-plus (增强)</option>
+                  <option value="jtdx">jtdx (深度)</option>
+                  <option value="hybrid">hybrid (融合)</option>
+                  <option value="dx">dx (定向)</option>
+                </select>
+                <label class="quick-check" id="wrap-quick-hybrid-exp" title="启用 hybrid 实验参数（仅 hybrid 模式生效，切换会重启解码进程）">
+                  <input type="checkbox" id="quick-hybrid-exp">
+                  <span>实验增强</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="stats-grid">
         <div class="stat-card">
           <div class="stat-label">本周期 / 上周期解码</div>
@@ -386,4 +447,3 @@
   <script src="/static/app.js"></script>
 </body>
 </html>
-
