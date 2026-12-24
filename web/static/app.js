@@ -8,6 +8,7 @@
     slots: [],
     logs: [],
     eventsSource: null,
+    radioBusy: false,
   };
 
   const el = {
@@ -29,6 +30,10 @@
     quickFreqInput: document.getElementById("quick-freq-input"),
     btnQuickTune: document.getElementById("btn-quick-tune"),
     quickRadioMode: document.getElementById("quick-radio-mode"),
+    quickRxant: document.getElementById("quick-rxant"),
+    quickRfgain: document.getElementById("quick-rfgain"),
+    btnRfgainDown: document.getElementById("btn-rfgain-down"),
+    btnRfgainUp: document.getElementById("btn-rfgain-up"),
     quickProfile: document.getElementById("quick-profile"),
     quickHybridExp: document.getElementById("quick-hybrid-exp"),
     wrapQuickHybridExp: document.getElementById("wrap-quick-hybrid-exp"),
@@ -149,13 +154,18 @@
 
     if (status.connection) {
       const c = status.connection;
+      const rs = status.radio_state;
       const parts = [];
       if (c.station) parts.push(c.station);
       if (c.slice_freq_mhz) parts.push(`${c.slice_freq_mhz} MHz ${c.slice_mode || ""}`.trim());
       parts.push(`DAX ${c.dax_channel}`);
       const badgeText = parts.join(" · ");
       el.radioBadge.textContent = badgeText;
-      el.statRadio.textContent = `${c.host}:${c.port} · ${badgeText} (${c.stream_id})`;
+      const extraParts = [];
+      if (rs?.rxant) extraParts.push(rs.rxant);
+      if (rs?.rfgain !== null && rs?.rfgain !== undefined) extraParts.push(`RF ${formatDb(rs.rfgain)}`);
+      const extraText = extraParts.length ? ` · ${extraParts.join(" · ")}` : "";
+      el.statRadio.textContent = `${c.host}:${c.port} · ${badgeText}${extraText} (${c.stream_id})`;
     } else if (status.running) {
       el.radioBadge.textContent = "正在握手...";
       el.statRadio.textContent = "正在连接 FlexRadio...";
@@ -198,8 +208,15 @@
     syncQuickbar(status);
   }
 
+  function formatDb(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return `${val} dB`;
+    return n > 0 ? `+${n} dB` : `${n} dB`;
+  }
+
   function syncQuickbar(status) {
     const conn = status?.connection;
+    const rs = status?.radio_state;
     const freqNum = conn?.slice_freq_mhz ? Number.parseFloat(conn.slice_freq_mhz) : NaN;
     el.bandBtns.forEach((btn) => {
       const bf = Number.parseFloat(btn.dataset.freq || "");
@@ -219,6 +236,67 @@
     ) {
       el.quickRadioMode.value = sliceMode;
     }
+
+    // RX antenna dropdown
+    const rxantVal = (rs?.rxant || "").trim().toUpperCase();
+    if (Array.isArray(rs?.ant_list) && rs.ant_list.length > 0) {
+      const antOptions = [...rs.ant_list];
+      if (rxantVal && !antOptions.includes(rxantVal)) {
+        antOptions.push(rxantVal);
+      }
+      const listKey = antOptions.join(",");
+      if (el.quickRxant.dataset.listKey !== listKey) {
+        el.quickRxant.innerHTML = "";
+        antOptions.forEach((ant) => {
+          const opt = document.createElement("option");
+          opt.value = ant;
+          opt.textContent = ant;
+          el.quickRxant.appendChild(opt);
+        });
+        el.quickRxant.dataset.listKey = listKey;
+      }
+    }
+    if (
+      rxantVal &&
+      document.activeElement !== el.quickRxant &&
+      Array.from(el.quickRxant.options).some((opt) => opt.value === rxantVal)
+    ) {
+      el.quickRxant.value = rxantVal;
+    }
+
+    // RF gain dropdown & step buttons
+    const gainValues = rs?.rfgain_info?.values;
+    if (Array.isArray(gainValues) && gainValues.length > 0) {
+      const opts = gainValues.map((v) => Number(v)).filter((v) => Number.isFinite(v));
+      if (rs?.rfgain !== null && rs?.rfgain !== undefined) {
+        const cur = Number(rs.rfgain);
+        if (Number.isFinite(cur) && !opts.includes(cur)) {
+          opts.push(cur);
+          opts.sort((a, b) => a - b);
+        }
+      }
+      const listKey = opts.join(",");
+      if (el.quickRfgain.dataset.listKey !== listKey) {
+        el.quickRfgain.innerHTML = "";
+        opts.forEach((v) => {
+          const opt = document.createElement("option");
+          opt.value = String(v);
+          opt.textContent = formatDb(v);
+          el.quickRfgain.appendChild(opt);
+        });
+        el.quickRfgain.dataset.listKey = listKey;
+      }
+    }
+    if (rs?.rfgain !== null && rs?.rfgain !== undefined && document.activeElement !== el.quickRfgain) {
+      const valStr = String(rs.rfgain);
+      if (Array.from(el.quickRfgain.options).some((opt) => opt.value === valStr)) {
+        el.quickRfgain.value = valStr;
+      }
+    }
+    const gIdx = el.quickRfgain.selectedIndex;
+    const gLen = el.quickRfgain.options.length;
+    el.btnRfgainDown.disabled = state.radioBusy || gIdx <= 0;
+    el.btnRfgainUp.disabled = state.radioBusy || gIdx < 0 || gIdx >= gLen - 1;
 
     const activeProfile = status?.profile || state.config?.profile || "wsjtx";
     const activeHybridExp =
@@ -647,11 +725,19 @@
   el.btnRestart.addEventListener("click", () => sendControl("restart"));
 
   function setRadioControlsDisabled(disabled) {
+    state.radioBusy = disabled;
     el.bandBtns.forEach((b) => {
       b.disabled = disabled;
     });
     el.btnQuickTune.disabled = disabled;
     el.quickRadioMode.disabled = disabled;
+    el.quickRxant.disabled = disabled;
+    el.quickRfgain.disabled = disabled;
+    el.btnRfgainDown.disabled = disabled;
+    el.btnRfgainUp.disabled = disabled;
+    if (!disabled) {
+      syncQuickbar(state.status);
+    }
   }
 
   async function tuneRadio(freqMhz, mode = null) {
@@ -703,6 +789,68 @@
     } catch (err) {
       toast(`切换电台模式失败: ${err.message}`, "err");
       el.quickRadioMode.value = prevMode;
+    } finally {
+      setRadioControlsDisabled(false);
+    }
+  }
+
+  async function switchRadioAntenna(rxant) {
+    const prevAnt = state.status?.radio_state?.rxant || "";
+    setRadioControlsDisabled(true);
+    try {
+      const res = await fetch("/api/radio/antenna", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rxant }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast(data.error || "切换接收天线失败", "err");
+        if (prevAnt) el.quickRxant.value = prevAnt;
+        return;
+      }
+      if (data.status) renderStatus(data.status);
+      toast(`接收天线已切换为 ${data.result?.rxant || rxant}`);
+    } catch (err) {
+      toast(`切换接收天线失败: ${err.message}`, "err");
+      if (prevAnt) el.quickRxant.value = prevAnt;
+    } finally {
+      setRadioControlsDisabled(false);
+    }
+  }
+
+  async function switchRadioRfgain(rfgain) {
+    const prevGain = state.status?.radio_state?.rfgain;
+    const gainNum = Number.parseInt(String(rfgain), 10);
+    if (!Number.isFinite(gainNum)) {
+      toast("无效的 RF 增益值", "err");
+      if (prevGain !== null && prevGain !== undefined) {
+        el.quickRfgain.value = String(prevGain);
+      }
+      return;
+    }
+    setRadioControlsDisabled(true);
+    try {
+      const res = await fetch("/api/radio/rfgain", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rfgain: gainNum }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast(data.error || "切换 RF 增益失败", "err");
+        if (prevGain !== null && prevGain !== undefined) {
+          el.quickRfgain.value = String(prevGain);
+        }
+        return;
+      }
+      if (data.status) renderStatus(data.status);
+      toast(`RF 增益已切换为 ${formatDb(data.result?.rfgain ?? gainNum)}`);
+    } catch (err) {
+      toast(`切换 RF 增益失败: ${err.message}`, "err");
+      if (prevGain !== null && prevGain !== undefined) {
+        el.quickRfgain.value = String(prevGain);
+      }
     } finally {
       setRadioControlsDisabled(false);
     }
@@ -768,6 +916,30 @@
 
   el.quickRadioMode.addEventListener("change", () => {
     switchRadioMode(el.quickRadioMode.value);
+  });
+
+  el.quickRxant.addEventListener("change", () => {
+    switchRadioAntenna(el.quickRxant.value);
+  });
+
+  el.quickRfgain.addEventListener("change", () => {
+    switchRadioRfgain(el.quickRfgain.value);
+  });
+
+  el.btnRfgainDown.addEventListener("click", () => {
+    const idx = el.quickRfgain.selectedIndex;
+    if (idx > 0) {
+      const targetVal = Number.parseInt(el.quickRfgain.options[idx - 1].value, 10);
+      switchRadioRfgain(targetVal);
+    }
+  });
+
+  el.btnRfgainUp.addEventListener("click", () => {
+    const idx = el.quickRfgain.selectedIndex;
+    if (idx >= 0 && idx < el.quickRfgain.options.length - 1) {
+      const targetVal = Number.parseInt(el.quickRfgain.options[idx + 1].value, 10);
+      switchRadioRfgain(targetVal);
+    }
   });
 
   el.quickProfile.addEventListener("change", () => {

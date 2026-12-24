@@ -91,6 +91,32 @@
             </div>
 
             <div class="quickbar-group">
+              <label class="quickbar-label" for="quick-rxant">接收天线</label>
+              <select id="quick-rxant" class="input input-sm quick-select">
+                <option value="ANT1">ANT1</option>
+                <option value="ANT2">ANT2</option>
+                <option value="RX_A">RX_A</option>
+                <option value="XVTA">XVTA</option>
+              </select>
+            </div>
+
+            <div class="quickbar-group">
+              <label class="quickbar-label" for="quick-rfgain">RF 增益</label>
+              <div class="quick-rfgain-wrap">
+                <button type="button" class="btn btn-sm quick-step-btn" id="btn-rfgain-down" title="降低一档 RF 增益">−</button>
+                <select id="quick-rfgain" class="input input-sm quick-select quick-rfgain-select">
+                  <option value="-8">-8 dB</option>
+                  <option value="0">0 dB</option>
+                  <option value="8">+8 dB</option>
+                  <option value="16">+16 dB</option>
+                  <option value="24">+24 dB</option>
+                  <option value="32">+32 dB</option>
+                </select>
+                <button type="button" class="btn btn-sm quick-step-btn" id="btn-rfgain-up" title="提高一档 RF 增益">+</button>
+              </div>
+            </div>
+
+            <div class="quickbar-group">
               <label class="quickbar-label" for="quick-profile">解码模式</label>
               <div class="quick-profile-wrap">
                 <select id="quick-profile" class="input input-sm quick-select">

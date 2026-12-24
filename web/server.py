@@ -29,8 +29,11 @@ from dxcc import DxccLookup
 from flexcontrol import (
     FlexControlError,
     FlexValidationError,
+    normalize_antenna,
     normalize_freq_mhz,
     normalize_radio_mode,
+    normalize_rfgain,
+    query_flex_slice_state,
     tune_flex_slice,
 )
 from pskreporter import PskReporterClient, extract_ft8_spot, is_valid_callsign, is_valid_grid
@@ -543,6 +546,8 @@ class DecoderManager:
         self._started_at: str | None = None
         self._active_args: list[str] = []
         self._connection: dict[str, Any] | None = None
+        self._radio_state: dict[str, Any] | None = None
+        self._radio_refresh_lock = threading.Lock()
 
         self._decodes: deque[dict[str, Any]] = deque(maxlen=2000)
         self._slots: deque[dict[str, Any]] = deque(maxlen=200)
@@ -624,8 +629,75 @@ class DecoderManager:
     def flush_pskr(self) -> tuple[bool, int, str]:
         return self.pskr.flush_now()
 
+    def _radio_state_payload(self, result: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "slice_id": result.get("slice_id", ""),
+            "slice_letter": result.get("slice_letter", ""),
+            "pan_id": result.get("pan_id", ""),
+            "rxant": result.get("rxant", ""),
+            "ant_list": list(result.get("ant_list") or []),
+            "rfgain": result.get("rfgain"),
+            "rfgain_info": dict(result.get("rfgain_info") or {}),
+            "updated_at": datetime.now(timezone.utc).strftime("%H:%M:%SZ"),
+        }
+
+    def refresh_radio_state(self, silent: bool = False) -> dict[str, Any] | None:
+        with self._lock:
+            conn = dict(self._connection) if self._connection else {}
+            cfg = dict(self._config)
+
+        host = str(conn.get("host") or cfg.get("host") or "").strip()
+        port = int(conn.get("port") or cfg.get("port") or 4992)
+        dax_channel = int(conn.get("dax_channel") or cfg.get("dax_channel") or 1)
+        station = str(conn.get("station") or cfg.get("station") or "").strip()
+        if not host:
+            if silent:
+                return None
+            raise FlexControlError("FlexRadio host IP is not known yet; wait for decoder connection or configure Radio Host")
+
+        try:
+            state = query_flex_slice_state(
+                host=host,
+                port=port,
+                dax_channel=dax_channel,
+                station=station,
+            )
+        except Exception:
+            if silent:
+                return None
+            raise
+
+        payload = self._radio_state_payload(state)
+        with self._lock:
+            self._radio_state = payload
+            if self._connection is not None:
+                if state.get("freq_mhz") is not None:
+                    self._connection["slice_freq_mhz"] = f"{state['freq_mhz']:.6f}"
+                if state.get("mode"):
+                    self._connection["slice_mode"] = state["mode"]
+        self._emit_status()
+        return dict(payload)
+
+    def _schedule_radio_state_refresh(self) -> None:
+        if not self._radio_refresh_lock.acquire(blocking=False):
+            return
+
+        def _worker() -> None:
+            try:
+                self.refresh_radio_state(silent=True)
+            finally:
+                self._radio_refresh_lock.release()
+
+        threading.Thread(
+            target=_worker, daemon=True, name="flex-state-refresh"
+        ).start()
+
     def _control_flex_slice(
-        self, freq_mhz: Any = None, mode: Any = None
+        self,
+        freq_mhz: Any = None,
+        mode: Any = None,
+        rxant: Any = None,
+        rfgain: Any = None,
     ) -> dict[str, Any]:
         clean_freq = normalize_freq_mhz(freq_mhz) if freq_mhz is not None else None
         clean_mode = (
@@ -633,8 +705,19 @@ class DecoderManager:
             if mode is not None and str(mode).strip() != ""
             else None
         )
-        if clean_freq is None and clean_mode is None:
-            raise FlexValidationError("请提供 freq_mhz 或 mode 参数")
+        clean_rxant = (
+            normalize_antenna(rxant)
+            if rxant is not None and str(rxant).strip() != ""
+            else None
+        )
+        clean_rfgain = normalize_rfgain(rfgain) if rfgain is not None else None
+        if (
+            clean_freq is None
+            and clean_mode is None
+            and clean_rxant is None
+            and clean_rfgain is None
+        ):
+            raise FlexValidationError("请提供 freq_mhz、mode、rxant 或 rfgain 参数")
 
         with self._lock:
             conn = dict(self._connection) if self._connection else {}
@@ -652,9 +735,13 @@ class DecoderManager:
             station=station,
             freq_mhz=clean_freq,
             mode=clean_mode,
+            rxant=clean_rxant,
+            rfgain=clean_rfgain,
         )
 
+        radio_state = self._radio_state_payload(result)
         with self._lock:
+            self._radio_state = radio_state
             if self._connection is not None:
                 if result.get("freq_mhz") is not None:
                     self._connection["slice_freq_mhz"] = f"{result['freq_mhz']:.6f}"
@@ -666,6 +753,10 @@ class DecoderManager:
             parts.append(f"频率 {clean_freq:.3f} MHz")
         if clean_mode is not None:
             parts.append(f"模式 {clean_mode}")
+        if clean_rxant is not None:
+            parts.append(f"接收天线 {clean_rxant}")
+        if clean_rfgain is not None:
+            parts.append(f"RF 增益 {clean_rfgain:+d} dB" if clean_rfgain > 0 else f"RF 增益 {clean_rfgain} dB")
         slice_desc = f"Slice {result.get('slice_letter') or result.get('slice_id')}"
         self._append_log("system", f"电台快捷控制 ({slice_desc}): " + " / ".join(parts))
         self._emit_status()
@@ -680,6 +771,16 @@ class DecoderManager:
         if mode is None or str(mode).strip() == "":
             raise FlexValidationError("mode 不能为空")
         return self._control_flex_slice(freq_mhz=None, mode=mode)
+
+    def set_radio_antenna(self, rxant: Any) -> dict[str, Any]:
+        if rxant is None or str(rxant).strip() == "":
+            raise FlexValidationError("rxant 不能为空")
+        return self._control_flex_slice(rxant=rxant)
+
+    def set_radio_rfgain(self, rfgain: Any) -> dict[str, Any]:
+        if rfgain is None or str(rfgain).strip() == "":
+            raise FlexValidationError("rfgain 不能为空")
+        return self._control_flex_slice(rfgain=rfgain)
 
     def clear_decodes(self) -> None:
         with self._lock:
@@ -714,6 +815,7 @@ class DecoderManager:
             self._manual_stop = False
             self._last_error = ""
             self._connection = None
+            self._radio_state = None
             cmd = build_cli_args(self.binary, self._config)
             self._active_args = cmd
             self._state = "starting"
@@ -751,6 +853,7 @@ class DecoderManager:
                 self._proc = None
                 self._state = "stopped"
                 self._connection = None
+                self._radio_state = None
                 proc = None
             else:
                 self._state = "stopping"
@@ -771,6 +874,7 @@ class DecoderManager:
                     self._proc = None
                 self._state = "stopped"
                 self._connection = None
+                self._radio_state = None
             self._append_log("system", "解码进程已停止")
             self._emit_status()
 
@@ -807,6 +911,7 @@ class DecoderManager:
             "started_at": self._started_at,
             "last_error": self._last_error,
             "connection": self._connection,
+            "radio_state": dict(self._radio_state) if self._radio_state else None,
             "active_cmd": " ".join(self._active_args),
             "total_decodes": self._total_decodes,
             "slots_completed": self._slots_completed,
@@ -905,6 +1010,7 @@ class DecoderManager:
                             self._last_error = ""
                     self._append_log("info", line)
                     self._emit_status()
+                    self._schedule_radio_state_refresh()
                     continue
 
                 slice_match = SLICE_UPDATE_RE.match(line.strip())
@@ -926,6 +1032,7 @@ class DecoderManager:
                                 )
                     self._append_log("info", line)
                     self._emit_status()
+                    self._schedule_radio_state_refresh()
                 else:
                     with self._lock:
                         if self._proc is proc and not self._manual_stop:
@@ -943,6 +1050,7 @@ class DecoderManager:
             if is_current:
                 self._proc = None
                 self._connection = None
+                self._radio_state = None
                 if manual:
                     self._state = "stopped"
                 else:
@@ -1027,6 +1135,27 @@ def make_handler(manager: DecoderManager) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/config":
                 self._send_json(HTTPStatus.OK, manager.get_config())
+                return
+
+            if path == "/api/radio/state":
+                qs = parse_qs(parsed.query)
+                if qs.get("refresh", ["0"])[0].strip() in ("1", "true", "yes"):
+                    try:
+                        rs = manager.refresh_radio_state(silent=False)
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {"ok": True, "radio_state": rs, "status": manager.get_status()},
+                        )
+                    except FlexControlError as exc:
+                        self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                else:
+                    st = manager.get_status()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "radio_state": st.get("radio_state"), "status": st},
+                    )
                 return
 
             if path == "/api/discover":
@@ -1139,6 +1268,45 @@ def make_handler(manager: DecoderManager) -> type[BaseHTTPRequestHandler]:
                     return
                 try:
                     result = manager.set_radio_mode(body.get("mode"))
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "result": result, "status": manager.get_status()},
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except FlexControlError as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                return
+
+            if path == "/api/radio/antenna":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                try:
+                    rxant = body.get("rxant")
+                    if rxant is None:
+                        rxant = body.get("antenna")
+                    result = manager.set_radio_antenna(rxant)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "result": result, "status": manager.get_status()},
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except FlexControlError as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                return
+
+            if path == "/api/radio/rfgain":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                try:
+                    result = manager.set_radio_rfgain(body.get("rfgain"))
                     self._send_json(
                         HTTPStatus.OK,
                         {"ok": True, "result": result, "status": manager.get_status()},

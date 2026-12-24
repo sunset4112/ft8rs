@@ -833,6 +833,28 @@ html, body {
   align-items: center;
   gap: 6px;
 }
+.quick-rfgain-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.quick-rfgain-select {
+  min-width: 82px;
+  font-family: var(--mono);
+}
+.quick-step-btn {
+  padding: 4px 8px;
+  min-width: 28px;
+  font-family: var(--mono);
+  font-weight: 700;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+.quick-step-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
 .input-sm {
   padding: 4px 8px;
   font-size: 12px;
