@@ -855,6 +855,43 @@ html, body {
   border-color: var(--accent);
   color: var(--accent);
 }
+.btn-freq-lock {
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  border-radius: 999px;
+}
+.btn-freq-lock.locked {
+  background: rgba(148, 163, 184, 0.14);
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  color: var(--text);
+}
+.btn-freq-lock.locked:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.btn-freq-lock.unlocked {
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(245, 158, 11, 0.65);
+  color: #fde68a;
+}
+.btn-freq-lock.unlocked:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.28);
+}
+.band-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.band-btn.active:disabled {
+  opacity: 0.92;
+  cursor: default;
+}
+.quick-freq-input:disabled,
+#quick-radio-mode:disabled {
+  opacity: 0.72;
+  cursor: not-allowed;
+}
 .input-sm {
   padding: 4px 8px;
   font-size: 12px;

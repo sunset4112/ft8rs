@@ -38,6 +38,10 @@ from flexcontrol import (
 )
 from pskreporter import PskReporterClient, extract_ft8_spot, is_valid_callsign, is_valid_grid
 
+
+class RadioControlLockedError(PermissionError):
+    """Raised when frequency/mode write is attempted while Web freq control is locked."""
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = Path(__file__).resolve().parent
 STATIC_DIR = WEB_DIR / "static"
@@ -547,7 +551,9 @@ class DecoderManager:
         self._active_args: list[str] = []
         self._connection: dict[str, Any] | None = None
         self._radio_state: dict[str, Any] | None = None
+        self._freq_control_unlocked = False
         self._radio_refresh_lock = threading.Lock()
+        self._radio_refresh_timer: threading.Timer | None = None
 
         self._decodes: deque[dict[str, Any]] = deque(maxlen=2000)
         self._slots: deque[dict[str, Any]] = deque(maxlen=200)
@@ -678,19 +684,70 @@ class DecoderManager:
         self._emit_status()
         return dict(payload)
 
-    def _schedule_radio_state_refresh(self) -> None:
+    def _cancel_radio_refresh_timer_locked(self) -> None:
+        timer = self._radio_refresh_timer
+        if timer is not None:
+            timer.cancel()
+            self._radio_refresh_timer = None
+
+    def _run_scheduled_radio_refresh(self) -> None:
+        with self._lock:
+            self._radio_refresh_timer = None
+            shutting_down = self._shutting_down
+        if shutting_down:
+            return
         if not self._radio_refresh_lock.acquire(blocking=False):
             return
+        try:
+            self.refresh_radio_state(silent=True)
+        finally:
+            self._radio_refresh_lock.release()
 
-        def _worker() -> None:
-            try:
-                self.refresh_radio_state(silent=True)
-            finally:
-                self._radio_refresh_lock.release()
+    def _schedule_radio_state_refresh(self, delay: float = 0.0) -> None:
+        if delay <= 0:
+            with self._lock:
+                self._cancel_radio_refresh_timer_locked()
+            if not self._radio_refresh_lock.acquire(blocking=False):
+                return
 
-        threading.Thread(
-            target=_worker, daemon=True, name="flex-state-refresh"
-        ).start()
+            def _worker() -> None:
+                try:
+                    self.refresh_radio_state(silent=True)
+                finally:
+                    self._radio_refresh_lock.release()
+
+            threading.Thread(
+                target=_worker, daemon=True, name="flex-state-refresh"
+            ).start()
+            return
+
+        with self._lock:
+            self._cancel_radio_refresh_timer_locked()
+            timer = threading.Timer(delay, self._run_scheduled_radio_refresh)
+            timer.daemon = True
+            self._radio_refresh_timer = timer
+            timer.start()
+
+    def set_freq_control_unlocked(self, unlocked: bool) -> bool:
+        value = bool(unlocked)
+        with self._lock:
+            self._freq_control_unlocked = value
+        self._append_log(
+            "system",
+            "已解锁 Web 频率/波段/模式控制（请注意不要与主程序同时改频）"
+            if value
+            else "已锁定 Web 频率/波段/模式控制（仅跟随主程序显示）",
+        )
+        self._emit_status()
+        return value
+
+    def _require_freq_unlocked(self) -> None:
+        with self._lock:
+            unlocked = self._freq_control_unlocked
+        if not unlocked:
+            raise RadioControlLockedError(
+                "频率与电台模式已锁定（仅跟随主程序）；如需由 Web 调频请先点击顶部解锁"
+            )
 
     def _control_flex_slice(
         self,
@@ -763,11 +820,13 @@ class DecoderManager:
         return result
 
     def tune_radio(self, freq_mhz: Any, mode: Any = None) -> dict[str, Any]:
+        self._require_freq_unlocked()
         if freq_mhz is None or str(freq_mhz).strip() == "":
             raise FlexValidationError("freq_mhz 不能为空")
         return self._control_flex_slice(freq_mhz=freq_mhz, mode=mode)
 
     def set_radio_mode(self, mode: Any) -> dict[str, Any]:
+        self._require_freq_unlocked()
         if mode is None or str(mode).strip() == "":
             raise FlexValidationError("mode 不能为空")
         return self._control_flex_slice(freq_mhz=None, mode=mode)
@@ -816,6 +875,7 @@ class DecoderManager:
             self._last_error = ""
             self._connection = None
             self._radio_state = None
+            self._cancel_radio_refresh_timer_locked()
             cmd = build_cli_args(self.binary, self._config)
             self._active_args = cmd
             self._state = "starting"
@@ -854,6 +914,7 @@ class DecoderManager:
                 self._state = "stopped"
                 self._connection = None
                 self._radio_state = None
+                self._cancel_radio_refresh_timer_locked()
                 proc = None
             else:
                 self._state = "stopping"
@@ -875,6 +936,7 @@ class DecoderManager:
                 self._state = "stopped"
                 self._connection = None
                 self._radio_state = None
+                self._cancel_radio_refresh_timer_locked()
             self._append_log("system", "解码进程已停止")
             self._emit_status()
 
@@ -912,6 +974,7 @@ class DecoderManager:
             "last_error": self._last_error,
             "connection": self._connection,
             "radio_state": dict(self._radio_state) if self._radio_state else None,
+            "freq_control_unlocked": self._freq_control_unlocked,
             "active_cmd": " ".join(self._active_args),
             "total_decodes": self._total_decodes,
             "slots_completed": self._slots_completed,
@@ -1010,7 +1073,7 @@ class DecoderManager:
                             self._last_error = ""
                     self._append_log("info", line)
                     self._emit_status()
-                    self._schedule_radio_state_refresh()
+                    self._schedule_radio_state_refresh(delay=0.0)
                     continue
 
                 slice_match = SLICE_UPDATE_RE.match(line.strip())
@@ -1032,7 +1095,7 @@ class DecoderManager:
                                 )
                     self._append_log("info", line)
                     self._emit_status()
-                    self._schedule_radio_state_refresh()
+                    self._schedule_radio_state_refresh(delay=1.5)
                 else:
                     with self._lock:
                         if self._proc is proc and not self._manual_stop:
@@ -1051,6 +1114,7 @@ class DecoderManager:
                 self._proc = None
                 self._connection = None
                 self._radio_state = None
+                self._cancel_radio_refresh_timer_locked()
                 if manual:
                     self._state = "stopped"
                 else:
@@ -1244,6 +1308,30 @@ def make_handler(manager: DecoderManager) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            if path == "/api/radio/lock":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                if "unlocked" not in body:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "缺少 unlocked 参数"})
+                    return
+                try:
+                    unlocked = _as_bool(body["unlocked"], "unlocked")
+                    saved_unlocked = manager.set_freq_control_unlocked(unlocked)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "freq_control_unlocked": saved_unlocked,
+                            "status": manager.get_status(),
+                        },
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                return
+
             if path == "/api/radio/tune":
                 body = self._read_json_body()
                 if body is None:
@@ -1254,6 +1342,8 @@ def make_handler(manager: DecoderManager) -> type[BaseHTTPRequestHandler]:
                         HTTPStatus.OK,
                         {"ok": True, "result": result, "status": manager.get_status()},
                     )
+                except RadioControlLockedError as exc:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 except FlexControlError as exc:
@@ -1272,6 +1362,8 @@ def make_handler(manager: DecoderManager) -> type[BaseHTTPRequestHandler]:
                         HTTPStatus.OK,
                         {"ok": True, "result": result, "status": manager.get_status()},
                     )
+                except RadioControlLockedError as exc:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 except FlexControlError as exc:

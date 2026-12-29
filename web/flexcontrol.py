@@ -533,7 +533,12 @@ def tune_flex_slice(
 
             client_handle = props.get("client_handle", "").strip()
             if client_handle:
-                bind_id = client_handle if client_handle.startswith("0x") else f"0x{client_handle}"
+                c_props = session.clients.get(_normalize_handle(client_handle), {})
+                client_uuid = c_props.get("client_id", "").strip()
+                if client_uuid:
+                    bind_id = client_uuid
+                else:
+                    bind_id = client_handle if client_handle.startswith("0x") else f"0x{client_handle}"
                 # SmartSDR multiFLEX requires client bind for non-GUI sessions on some firmware; ignore unsupported error.
                 session.command(f"client bind client_id={bind_id}")
 

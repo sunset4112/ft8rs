@@ -26,6 +26,7 @@
     btnStop: document.getElementById("btn-stop"),
     btnRestart: document.getElementById("btn-restart"),
 
+    btnFreqLock: document.getElementById("btn-freq-lock"),
     bandBtns: Array.from(document.querySelectorAll(".band-btn")),
     quickFreqInput: document.getElementById("quick-freq-input"),
     btnQuickTune: document.getElementById("btn-quick-tune"),
@@ -217,16 +218,30 @@
   function syncQuickbar(status) {
     const conn = status?.connection;
     const rs = status?.radio_state;
+    const freqUnlocked = Boolean(status?.freq_control_unlocked);
+
+    el.btnFreqLock.classList.toggle("unlocked", freqUnlocked);
+    el.btnFreqLock.classList.toggle("locked", !freqUnlocked);
+    el.btnFreqLock.textContent = freqUnlocked ? "🔓 Web 控频中" : "🔒 跟随主程序";
+    el.btnFreqLock.title = freqUnlocked
+      ? "当前允许 Web 修改频率/波段/电台模式；点击恢复只读锁定"
+      : "频率/波段/电台模式已锁定（仅跟随主程序）；点击可临时解锁";
+    el.btnFreqLock.disabled = state.radioBusy;
+
+    const freqDisabled = state.radioBusy || !freqUnlocked;
     const freqNum = conn?.slice_freq_mhz ? Number.parseFloat(conn.slice_freq_mhz) : NaN;
     el.bandBtns.forEach((btn) => {
       const bf = Number.parseFloat(btn.dataset.freq || "");
       const isMatch = Number.isFinite(freqNum) && Number.isFinite(bf) && Math.abs(freqNum - bf) < 0.002;
       btn.classList.toggle("active", isMatch);
+      btn.disabled = freqDisabled;
     });
 
     if (Number.isFinite(freqNum) && document.activeElement !== el.quickFreqInput) {
       el.quickFreqInput.value = freqNum.toFixed(3);
     }
+    el.quickFreqInput.disabled = freqDisabled;
+    el.btnQuickTune.disabled = freqDisabled;
 
     const sliceMode = (conn?.slice_mode || "").trim().toUpperCase();
     if (
@@ -236,6 +251,7 @@
     ) {
       el.quickRadioMode.value = sliceMode;
     }
+    el.quickRadioMode.disabled = freqDisabled;
 
     // RX antenna dropdown
     const rxantVal = (rs?.rxant || "").trim().toUpperCase();
@@ -295,6 +311,8 @@
     }
     const gIdx = el.quickRfgain.selectedIndex;
     const gLen = el.quickRfgain.options.length;
+    el.quickRxant.disabled = state.radioBusy;
+    el.quickRfgain.disabled = state.radioBusy;
     el.btnRfgainDown.disabled = state.radioBusy || gIdx <= 0;
     el.btnRfgainUp.disabled = state.radioBusy || gIdx < 0 || gIdx >= gLen - 1;
 
@@ -726,9 +744,11 @@
 
   function setRadioControlsDisabled(disabled) {
     state.radioBusy = disabled;
+    el.btnFreqLock.disabled = disabled;
     el.bandBtns.forEach((b) => {
       b.disabled = disabled;
     });
+    el.quickFreqInput.disabled = disabled;
     el.btnQuickTune.disabled = disabled;
     el.quickRadioMode.disabled = disabled;
     el.quickRxant.disabled = disabled;
@@ -740,7 +760,39 @@
     }
   }
 
+  async function toggleFreqControlLock() {
+    const nextUnlocked = !Boolean(state.status?.freq_control_unlocked);
+    el.btnFreqLock.disabled = true;
+    try {
+      const res = await fetch("/api/radio/lock", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ unlocked: nextUnlocked }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast(data.error || "切换控频锁状态失败", "err");
+        return;
+      }
+      if (data.status) renderStatus(data.status);
+      toast(
+        data.freq_control_unlocked
+          ? "已解锁 Web 频率/波段/模式控制（注意勿与主程序同时改频）"
+          : "已恢复只读锁定，频率仅跟随主程序"
+      );
+    } catch (err) {
+      toast(`切换控频锁状态失败: ${err.message}`, "err");
+    } finally {
+      el.btnFreqLock.disabled = false;
+      syncQuickbar(state.status);
+    }
+  }
+
   async function tuneRadio(freqMhz, mode = null) {
+    if (!state.status?.freq_control_unlocked) {
+      toast("频率与电台模式已锁定（仅跟随主程序），如需控制请先点击顶部解锁", "err");
+      return;
+    }
     const num = Number.parseFloat(String(freqMhz).trim());
     if (!Number.isFinite(num) || num < 0.03 || num > 60) {
       toast("请输入有效频率 (0.03 – 60 MHz)", "err");
@@ -771,6 +823,11 @@
 
   async function switchRadioMode(mode) {
     const prevMode = state.status?.connection?.slice_mode || "DIGU";
+    if (!state.status?.freq_control_unlocked) {
+      el.quickRadioMode.value = prevMode;
+      toast("频率与电台模式已锁定（仅跟随主程序），如需控制请先点击顶部解锁", "err");
+      return;
+    }
     setRadioControlsDisabled(true);
     try {
       const res = await fetch("/api/radio/mode", {
@@ -898,6 +955,8 @@
       syncQuickbar(state.status);
     }
   }
+
+  el.btnFreqLock.addEventListener("click", toggleFreqControlLock);
 
   el.bandBtns.forEach((btn) => {
     btn.addEventListener("click", () => tuneRadio(btn.dataset.freq));
