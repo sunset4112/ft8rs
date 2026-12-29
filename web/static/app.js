@@ -38,6 +38,11 @@
     quickProfile: document.getElementById("quick-profile"),
     quickHybridExp: document.getElementById("quick-hybrid-exp"),
     wrapQuickHybridExp: document.getElementById("wrap-quick-hybrid-exp"),
+    meterSText: document.getElementById("meter-s-text"),
+    meterDbmText: document.getElementById("meter-dbm-text"),
+    meterBarFill: document.getElementById("meter-bar-fill"),
+    meterBarPeak: document.getElementById("meter-bar-peak"),
+    meterPeakText: document.getElementById("meter-peak-text"),
 
     statCurSlot: document.getElementById("stat-cur-slot"),
     statLastSlot: document.getElementById("stat-last-slot"),
@@ -207,6 +212,43 @@
     }
 
     syncQuickbar(status);
+    renderMeter(status.meter);
+  }
+
+  function renderMeter(meter) {
+    if (!el.meterSText) return;
+    if (!meter || !meter.active || meter.dbm === null || meter.dbm === undefined) {
+      el.meterSText.textContent = "--";
+      el.meterSText.className = "meter-s-badge";
+      el.meterDbmText.textContent = "-- dBm";
+      el.meterBarFill.style.clipPath = "inset(0 100% 0 0)";
+      el.meterBarPeak.classList.add("hidden");
+      el.meterPeakText.textContent = "峰值 --";
+      return;
+    }
+
+    const dbm = Number(meter.dbm);
+    const pct = Math.max(0, Math.min(100, Number(meter.pct ?? 0)));
+    const peakPct = Math.max(0, Math.min(100, Number(meter.peak_pct ?? pct)));
+
+    let lvl = "lvl-low";
+    if (dbm >= -73) lvl = "lvl-over";
+    else if (dbm >= -85) lvl = "lvl-high";
+    else if (dbm >= -103) lvl = "lvl-mid";
+
+    el.meterSText.textContent = meter.s_text || "--";
+    el.meterSText.className = `meter-s-badge ${lvl}`;
+    el.meterDbmText.textContent = `${dbm.toFixed(1)} dBm`;
+    el.meterBarFill.style.clipPath = `inset(0 ${(100 - pct).toFixed(1)}% 0 0)`;
+
+    el.meterBarPeak.classList.remove("hidden");
+    el.meterBarPeak.style.left = `${peakPct.toFixed(1)}%`;
+    if (meter.peak_dbm !== null && meter.peak_dbm !== undefined) {
+      el.meterPeakText.textContent = `峰值 ${Number(meter.peak_dbm).toFixed(1)} dBm`;
+      el.meterPeakText.title = `近 2 秒峰值: ${meter.peak_s_text || ""} (${Number(meter.peak_dbm).toFixed(1)} dBm)`;
+    } else {
+      el.meterPeakText.textContent = "峰值 --";
+    }
   }
 
   function formatDb(val) {
@@ -1094,6 +1136,10 @@
 
     es.addEventListener("status", (ev) => {
       renderStatus(JSON.parse(ev.data));
+    });
+
+    es.addEventListener("meter", (ev) => {
+      renderMeter(JSON.parse(ev.data));
     });
 
     es.addEventListener("log", (ev) => {

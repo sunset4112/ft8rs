@@ -135,6 +135,30 @@
             </div>
           </div>
         </div>
+
+        <div class="quickbar-meter-row" id="smeter-panel" aria-label="实时信号强度 S 表">
+          <span class="quickbar-label">信号强度</span>
+          <span class="meter-s-badge" id="meter-s-text">--</span>
+          <span class="meter-dbm" id="meter-dbm-text">-- dBm</span>
+          <div class="meter-bar-wrap">
+            <div class="meter-track" id="meter-bar-track">
+              <div class="meter-fill" id="meter-bar-fill"></div>
+              <div class="meter-peak hidden" id="meter-bar-peak"></div>
+              <div class="meter-s9-mark" title="S9 (-73 dBm)"></div>
+            </div>
+            <div class="meter-ticks">
+              <span style="left: 6.7%">S1</span>
+              <span style="left: 20.0%">S3</span>
+              <span style="left: 33.3%">S5</span>
+              <span style="left: 46.7%">S7</span>
+              <span class="tick-s9" style="left: 60.0%">S9</span>
+              <span class="tick-over" style="left: 73.3%">+20</span>
+              <span class="tick-over" style="left: 86.7%">+40</span>
+              <span class="tick-over tick-end" style="left: 100.0%">+60</span>
+            </div>
+          </div>
+          <span class="meter-peak-text" id="meter-peak-text">峰值 --</span>
+        </div>
       </div>
 
       <div class="stats-grid">

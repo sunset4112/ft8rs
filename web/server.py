@@ -36,6 +36,7 @@ from flexcontrol import (
     query_flex_slice_state,
     tune_flex_slice,
 )
+from flexmeter import FlexMeterMonitor
 from pskreporter import PskReporterClient, extract_ft8_spot, is_valid_callsign, is_valid_grid
 
 
@@ -518,6 +519,10 @@ class SSEHub:
             if q in self._clients:
                 self._clients.remove(q)
 
+    def has_clients(self) -> bool:
+        with self._lock:
+            return bool(self._clients)
+
     def broadcast(self, event_name: str, payload: Any) -> None:
         frame = f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
         with self._lock:
@@ -583,12 +588,31 @@ class DecoderManager:
             on_status=self._emit_status,
         )
         self.pskr.update_config(self._config)
+        self.meter = FlexMeterMonitor(on_update=self._on_meter_update)
+
+    def _on_meter_update(self, payload: dict[str, Any]) -> None:
+        if self.sse.has_clients():
+            self.sse.broadcast("meter", payload)
+
+    def _sync_meter_target(self) -> None:
+        with self._lock:
+            conn = dict(self._connection) if self._connection else None
+            rs = dict(self._radio_state) if self._radio_state else None
+            cfg = dict(self._config)
+        if not conn:
+            self.meter.configure("", 4992, "")
+            return
+        host = str(conn.get("host") or cfg.get("host") or "").strip()
+        port = int(conn.get("port") or cfg.get("port") or 4992)
+        slice_id = str((rs or {}).get("slice_id") or "0").strip()
+        self.meter.configure(host, port, slice_id)
 
     def snapshot(self) -> dict[str, Any]:
         pskr_status = self.pskr.get_status()
+        meter_status = self.meter.get_snapshot()
         with self._lock:
             return {
-                "status": self._status_locked(pskr_status),
+                "status": self._status_locked(pskr_status, meter_status),
                 "config": dict(self._config),
                 "decodes": list(self._decodes),
                 "slots": list(self._slots),
@@ -597,8 +621,9 @@ class DecoderManager:
 
     def get_status(self) -> dict[str, Any]:
         pskr_status = self.pskr.get_status()
+        meter_status = self.meter.get_snapshot()
         with self._lock:
-            return self._status_locked(pskr_status)
+            return self._status_locked(pskr_status, meter_status)
 
     def get_decodes(self) -> dict[str, Any]:
         with self._lock:
@@ -682,6 +707,7 @@ class DecoderManager:
                 if state.get("mode"):
                     self._connection["slice_mode"] = state["mode"]
         self._emit_status()
+        self._sync_meter_target()
         return dict(payload)
 
     def _cancel_radio_refresh_timer_locked(self) -> None:
@@ -817,6 +843,7 @@ class DecoderManager:
         slice_desc = f"Slice {result.get('slice_letter') or result.get('slice_id')}"
         self._append_log("system", f"电台快捷控制 ({slice_desc}): " + " / ".join(parts))
         self._emit_status()
+        self._sync_meter_target()
         return result
 
     def tune_radio(self, freq_mhz: Any, mode: Any = None) -> dict[str, Any]:
@@ -918,6 +945,7 @@ class DecoderManager:
                 proc = None
             else:
                 self._state = "stopping"
+        self.meter.configure("", 4992, "")
         self._emit_status()
 
         if proc is not None:
@@ -947,6 +975,7 @@ class DecoderManager:
     def shutdown(self) -> None:
         self._shutting_down = True
         self.stop()
+        self.meter.shutdown()
         self.pskr.shutdown()
 
     def _dial_freq_hz_locked(self) -> int:
@@ -964,7 +993,9 @@ class DecoderManager:
         except ValueError:
             return 0
 
-    def _status_locked(self, pskr_status: dict[str, Any]) -> dict[str, Any]:
+    def _status_locked(
+        self, pskr_status: dict[str, Any], meter_status: dict[str, Any]
+    ) -> dict[str, Any]:
         running = self._proc is not None and self._proc.poll() is None
         return {
             "state": self._state,
@@ -974,6 +1005,7 @@ class DecoderManager:
             "last_error": self._last_error,
             "connection": self._connection,
             "radio_state": dict(self._radio_state) if self._radio_state else None,
+            "meter": meter_status,
             "freq_control_unlocked": self._freq_control_unlocked,
             "active_cmd": " ".join(self._active_args),
             "total_decodes": self._total_decodes,
@@ -1073,6 +1105,7 @@ class DecoderManager:
                             self._last_error = ""
                     self._append_log("info", line)
                     self._emit_status()
+                    self._sync_meter_target()
                     self._schedule_radio_state_refresh(delay=0.0)
                     continue
 
@@ -1126,6 +1159,7 @@ class DecoderManager:
         if not is_current:
             return
 
+        self.meter.configure("", 4992, "")
         if not manual:
             self._append_log("error", f"解码进程退出 (code={rc}): {last_err}")
         self._emit_status()
