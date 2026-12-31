@@ -192,7 +192,7 @@ jobs:
       - name: Prepare checksums
         run: |
           cd artifacts
-          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          sha256sum *.tar.gz *.zip *.dmg > SHA256SUMS.txt
 
       - name: Publish release
         uses: softprops/action-gh-release@v3
@@ -206,8 +206,8 @@ jobs:
           body: |
             Assets use the default rustfft@3840 backend and have no FFTW runtime dependency:
             - `ft8rs-windows-x86_64.zip` — Windows GUI (`ft8rs.exe`) + CLI (`ft8rs-cli.exe`)
-            - `ft8rs-macos-arm64.tar.gz` — macOS Apple Silicon (M1–M4) GUI (`ft8rs.app`) + CLI (`ft8rs-cli`)
-            - `ft8rs-macos-x86_64.tar.gz` — macOS Intel GUI (`ft8rs.app`) + CLI (`ft8rs-cli`)
+            - `ft8rs-macos-arm64.dmg` — macOS Apple Silicon (M1–M4) DMG 安装镜像（内含 `ft8rs.app`、`Applications` 快捷方式与 `ft8rs-cli`）
+            - `ft8rs-macos-x86_64.dmg` — macOS Intel DMG 安装镜像（内含 `ft8rs.app`、`Applications` 快捷方式与 `ft8rs-cli`）
             - `ft8rs-linux-x86_64.tar.gz` — Linux CLI (`ft8rs-cli`)
             - `ft8rs-web-ui.tar.gz` — FlexRadio Web 控制台（`web/` + `deploy.sh`，x86_64 / ARM64 通用，含实时 S 表、接收天线/RF 增益调节与默认控频锁）
 
@@ -216,5 +216,6 @@ jobs:
           files: |
             artifacts/*.tar.gz
             artifacts/*.zip
+            artifacts/*.dmg
             artifacts/*.sha256
             artifacts/SHA256SUMS.txt

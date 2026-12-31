@@ -9,7 +9,9 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
+import time
 
 
 NUMBER = r"(?:0|[1-9][0-9]*)"
@@ -49,6 +51,12 @@ def build_metadata(env, platform, arch=None):
         version = f"0.0.0-dev.{run_number}.g{sha[:12]}"
     package_name = f"ft8rs-{platform}-{arch}"
     archive_stem = package_name if release else f"{package_name}-{version}"
+    if platform == "windows":
+        archive_ext = ".zip"
+    elif platform == "macos":
+        archive_ext = ".dmg"
+    else:
+        archive_ext = ".tar.gz"
     return {
         "version": version,
         "channel": "release" if release else "dev",
@@ -64,7 +72,7 @@ def build_metadata(env, platform, arch=None):
         "platform": platform,
         "arch": arch,
         "package_name": package_name,
-        "archive_name": archive_stem + (".zip" if platform == "windows" else ".tar.gz"),
+        "archive_name": archive_stem + archive_ext,
     }
 
 
@@ -96,10 +104,10 @@ def readme_text(info):
     elif macos:
         start = (
             "MACOS QUICK START\n"
-            "1. Extract the archive. Drag ft8rs.app to /Applications or run it in\n"
-            "   place; keep ALLCALL7.TXT beside ft8rs-cli for CLI use.\n"
+            "1. Open the DMG and drag ft8rs.app into Applications. For CLI use,\n"
+            "   copy ft8rs-cli and ALLCALL7.TXT together into a local folder.\n"
             "2. Because the app is unsigned, right-click ft8rs.app and choose Open\n"
-            "   on first launch (or clear quarantine with xattr -dr com.apple.quarantine ft8rs.app).\n"
+            "   on first launch (or clear quarantine with xattr -dr com.apple.quarantine /Applications/ft8rs.app).\n"
             "3. Allow microphone access for ft8.rs in System Settings > Privacy & Security.\n"
             "4. In Settings > Audio, select your receiver input and press Play.\n"
         )
@@ -154,7 +162,36 @@ def readme_text(info):
     )
 
 
-def package(root, info, output, bin_dir=None, app_bundle=None):
+def create_dmg(staging, archive, volume_name):
+    """Build a compressed UDZO macOS disk image via hdiutil (with retry for transient busy errors)."""
+    if archive.exists():
+        archive.unlink()
+    cmd = [
+        "hdiutil",
+        "create",
+        "-volname",
+        volume_name,
+        "-srcfolder",
+        str(staging),
+        "-ov",
+        "-format",
+        "UDZO",
+        "-imagekey",
+        "zlib-level=9",
+        str(archive),
+    ]
+    last_err = ""
+    for attempt in range(1, 4):
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode == 0 and archive.is_file():
+            return
+        last_err = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()
+        if attempt < 3:
+            time.sleep(2.0 * attempt)
+    raise RuntimeError(f"hdiutil create failed after 3 attempts: {last_err}")
+
+
+def package(root, info, output, bin_dir=None, app_bundle=None, dmg_builder=None):
     output.mkdir(parents=True, exist_ok=True)
     platform = info["platform"]
     windows = platform == "windows"
@@ -181,18 +218,25 @@ def package(root, info, output, bin_dir=None, app_bundle=None):
             app_exe = bundle_dest / "Contents/MacOS/ft8rs"
             if app_exe.is_file():
                 app_exe.chmod(app_exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            apps_link = staging / "Applications"
+            if not apps_link.exists() and not apps_link.is_symlink():
+                os.symlink("/Applications", apps_link)
         shutil.copy2(root / "crates/ft8rs-core/ALLCALL7.TXT", staging / "ALLCALL7.TXT")
         (staging / "BUILD-INFO.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
         (staging / "README.txt").write_text(
             readme_text(info),
             encoding="utf-8",
         )
-        suffix = ".zip" if windows else ".tar.gz"
         archive = output / info["archive_name"]
-        shutil.make_archive(
-            str(archive)[:-len(suffix)], "zip" if windows else "gztar",
-            root_dir=work, base_dir=info["package_name"],
-        )
+        if macos:
+            builder = dmg_builder or create_dmg
+            builder(staging, archive, f"ft8.rs {info['version']}")
+        else:
+            suffix = ".zip" if windows else ".tar.gz"
+            shutil.make_archive(
+                str(archive)[:-len(suffix)], "zip" if windows else "gztar",
+                root_dir=work, base_dir=info["package_name"],
+            )
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     Path(str(archive) + ".sha256").write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
     return archive

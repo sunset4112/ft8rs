@@ -135,7 +135,7 @@ class PackageReleaseTests(unittest.TestCase):
                 digest = hashlib.sha256(archive.read_bytes()).hexdigest()
                 self.assertEqual(Path(str(archive) + ".sha256").read_text(), f"{digest}  {archive.name}\n")
 
-    def test_macos_archives_include_app_bundle_and_cli(self):
+    def test_macos_dmg_staging_includes_app_bundle_applications_link_and_cli(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             bin_dir = root / "target/x86_64-apple-darwin/release"
@@ -150,31 +150,51 @@ class PackageReleaseTests(unittest.TestCase):
             database.write_bytes(b"allcall")
             for arch in ("arm64", "x86_64"):
                 info = build_metadata(
-                    self.env(GITHUB_EVENT_NAME="push", GITHUB_REF_TYPE="tag", GITHUB_REF="refs/tags/v0.0.37", GITHUB_REF_NAME="v0.0.37"),
+                    self.env(GITHUB_EVENT_NAME="push", GITHUB_REF_TYPE="tag", GITHUB_REF="refs/tags/v0.0.38", GITHUB_REF_NAME="v0.0.38"),
                     "macos",
                     arch=arch,
                 )
-                self.assertEqual(info["archive_name"], f"ft8rs-macos-{arch}.tar.gz")
-                archive = package(root, info, root / "dist", bin_dir=bin_dir, app_bundle=app_bundle)
-                prefix = info["package_name"] + "/"
-                with tarfile.open(archive) as contents:
-                    names = {m.name for m in contents if m.isfile()}
-                    self.assertTrue(contents.getmember(prefix + "ft8rs-cli").mode & 0o111)
-                    self.assertTrue(contents.getmember(prefix + "ft8rs.app/Contents/MacOS/ft8rs").mode & 0o111)
-                    readme = contents.extractfile(prefix + "README.txt").read().decode("utf-8")
-                self.assertEqual(
-                    names,
-                    {
-                        prefix + "ft8rs-cli",
-                        prefix + "ft8rs.app/Contents/MacOS/ft8rs",
-                        prefix + "ft8rs.app/Contents/Info.plist",
-                        prefix + "ALLCALL7.TXT",
-                        prefix + "BUILD-INFO.json",
-                        prefix + "README.txt",
-                    },
+                self.assertEqual(info["archive_name"], f"ft8rs-macos-{arch}.dmg")
+                captured = {}
+
+                def fake_dmg(staging, archive_path, volume_name):
+                    captured["volume_name"] = volume_name
+                    captured["apps_target"] = os.readlink(staging / "Applications")
+                    captured["cli_mode"] = (staging / "ft8rs-cli").stat().st_mode
+                    captured["gui_mode"] = (staging / "ft8rs.app/Contents/MacOS/ft8rs").stat().st_mode
+                    captured["readme"] = (staging / "README.txt").read_text(encoding="utf-8")
+                    captured["files"] = sorted(
+                        str(p.relative_to(staging))
+                        for p in staging.rglob("*")
+                        if p.is_file() or p.is_symlink()
+                    )
+                    archive_path.write_bytes(f"fake-dmg-{arch}".encode("utf-8"))
+
+                archive = package(
+                    root, info, root / "dist",
+                    bin_dir=bin_dir, app_bundle=app_bundle, dmg_builder=fake_dmg,
                 )
-                self.assertTrue(readme.isascii())
-                self.assertIn("MACOS QUICK START", readme)
+                self.assertEqual(archive.name, f"ft8rs-macos-{arch}.dmg")
+                self.assertEqual(captured["volume_name"], "ft8.rs 0.0.38")
+                self.assertEqual(captured["apps_target"], "/Applications")
+                self.assertTrue(captured["cli_mode"] & 0o111)
+                self.assertTrue(captured["gui_mode"] & 0o111)
+                self.assertTrue(captured["readme"].isascii())
+                self.assertIn("Open the DMG and drag ft8rs.app into Applications", captured["readme"])
+                self.assertEqual(
+                    captured["files"],
+                    [
+                        "ALLCALL7.TXT",
+                        "Applications",
+                        "BUILD-INFO.json",
+                        "README.txt",
+                        "ft8rs-cli",
+                        "ft8rs.app/Contents/Info.plist",
+                        "ft8rs.app/Contents/MacOS/ft8rs",
+                    ],
+                )
+                digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                self.assertEqual(Path(str(archive) + ".sha256").read_text(), f"{digest}  {archive.name}\n")
 
 
 if __name__ == "__main__":
