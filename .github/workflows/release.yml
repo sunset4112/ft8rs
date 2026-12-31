@@ -22,10 +22,24 @@ jobs:
         include:
           - os: ubuntu-latest
             platform: linux
+            arch: x86_64
             package_name: ft8rs-linux-x86_64
+            rust_target: ""
           - os: windows-latest
             platform: windows
+            arch: x86_64
             package_name: ft8rs-windows-x86_64
+            rust_target: ""
+          - os: macos-latest
+            platform: macos
+            arch: arm64
+            package_name: ft8rs-macos-arm64
+            rust_target: ""
+          - os: macos-latest
+            platform: macos
+            arch: x86_64
+            package_name: ft8rs-macos-x86_64
+            rust_target: x86_64-apple-darwin
 
     steps:
       - name: Checkout
@@ -34,12 +48,15 @@ jobs:
       - name: Install Rust
         id: rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
 
       - name: Prepare version and provenance
         id: metadata
         run: >-
-          python scripts/package_release.py metadata
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/package_release.py metadata
           --platform "${{ matrix.platform }}"
+          --arch "${{ matrix.arch }}"
           --output "${{ runner.temp }}/ft8rs-build-info.json"
 
       - name: Cache Cargo build data
@@ -49,12 +66,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          # Each source snapshot can save fresh build data. Tag/branch builds
-          # restore compatible main caches; GitHub cannot share sibling-tag caches.
-          key: cargo-release-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', '.cargo/config.toml') }}-${{ github.sha }}
+          key: cargo-release-v3-${{ runner.os }}-${{ matrix.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', '.cargo/config.toml') }}-${{ github.sha }}
           restore-keys: |
-            cargo-release-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', '.cargo/config.toml') }}-
-            cargo-release-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
+            cargo-release-v3-${{ runner.os }}-${{ matrix.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', '.cargo/config.toml') }}-
+            cargo-release-v3-${{ runner.os }}-${{ matrix.arch }}-${{ steps.rust.outputs.cachekey }}-
 
       - name: Identify Linux dependency cache
         if: runner.os == 'Linux'
@@ -76,7 +91,6 @@ jobs:
         id: deb-install
         run: python3 scripts/install_linux_deps.py libasound2-dev pkg-config
 
-      # Save immediately: a later Rust build failure must not discard valid DEBs.
       - name: Save updated Linux DEB snapshot
         if: runner.os == 'Linux' && steps.deb-install.outputs.cache-key != steps.deb-cache.outputs.cache-matched-key
         uses: actions/cache/save@v5
@@ -84,34 +98,51 @@ jobs:
           path: dist/linux-deps/snapshot
           key: ${{ steps.deb-install.outputs.cache-key }}
 
-      - name: Build CLI release binary
+      - name: Build CLI release binary (Linux)
         if: runner.os == 'Linux'
         env:
           FT8RS_RELEASE_TAG: ${{ steps.metadata.outputs.release_tag }}
-        run: cargo build --release --locked -p ft8rs-cli --timings
+        run: cargo build --release --locked -p ft8rs-cli
 
-      # The GUI is shipped on Windows this phase (macOS is built locally; Linux
-      # GUI packaging is out of scope).
       - name: Build CLI and GUI together (Windows)
         if: runner.os == 'Windows'
         env:
           FT8RS_RELEASE_TAG: ${{ steps.metadata.outputs.release_tag }}
-        run: cargo build --release --locked -p ft8rs-cli -p ft8rs-gui --timings
+        run: cargo build --release --locked -p ft8rs-cli -p ft8rs-gui
 
-      - name: Package binaries and source information
+      - name: Build CLI and GUI together (macOS)
+        if: runner.os == 'macOS'
+        env:
+          FT8RS_RELEASE_TAG: ${{ steps.metadata.outputs.release_tag }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          if [ -n "$RUST_TARGET" ]; then
+            cargo build --release --locked --target "$RUST_TARGET" -p ft8rs-cli -p ft8rs-gui
+            SKIP_BUILD=1 TARGET_DIR="target/${RUST_TARGET}/release" bash scripts/bundle-macos.sh
+          else
+            cargo build --release --locked -p ft8rs-cli -p ft8rs-gui
+            SKIP_BUILD=1 TARGET_DIR="target/release" bash scripts/bundle-macos.sh
+          fi
+
+      - name: Package binaries and source information (Linux/Windows)
+        if: runner.os != 'macOS'
         run: >-
-          python scripts/package_release.py package
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/package_release.py package
           --metadata "${{ runner.temp }}/ft8rs-build-info.json"
 
-      - name: Upload build timings
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: build-timings-${{ matrix.platform }}
-          path: target/cargo-timings/*.html
-          if-no-files-found: ignore
-          retention-days: 1
-          overwrite: true
+      - name: Package binaries and app bundle (macOS)
+        if: runner.os == 'macOS'
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          BIN_DIR="target/release"
+          if [ -n "$RUST_TARGET" ]; then
+            BIN_DIR="target/${RUST_TARGET}/release"
+          fi
+          python3 scripts/package_release.py package \
+            --metadata "${{ runner.temp }}/ft8rs-build-info.json" \
+            --bin-dir "$BIN_DIR" \
+            --app-bundle dist/ft8rs.app
 
       - name: Upload packaged binary
         uses: actions/upload-artifact@v6
@@ -141,7 +172,7 @@ jobs:
       - name: Prepare release identity
         id: metadata
         run: >-
-          python scripts/package_release.py metadata
+          python3 scripts/package_release.py metadata
           --platform linux
           --output "${{ runner.temp }}/ft8rs-build-info.json"
 
@@ -151,6 +182,12 @@ jobs:
           path: artifacts
           pattern: ft8rs-*
           merge-multiple: true
+
+      - name: Package Web UI bundle
+        run: |
+          tar --exclude=config.json --exclude=__pycache__ --exclude='*.pyc' \
+            -czf artifacts/ft8rs-web-ui.tar.gz web deploy.sh
+          (cd artifacts && sha256sum ft8rs-web-ui.tar.gz > ft8rs-web-ui.tar.gz.sha256)
 
       - name: Prepare checksums
         run: |
@@ -168,8 +205,11 @@ jobs:
           fail_on_unmatched_files: true
           body: |
             Assets use the default rustfft@3840 backend and have no FFTW runtime dependency:
-            - `ft8rs-linux-x86_64.tar.gz` — CLI (`ft8rs-cli`)
-            - `ft8rs-windows-x86_64.zip` — GUI (`ft8rs.exe`) + CLI (`ft8rs-cli.exe`)
+            - `ft8rs-windows-x86_64.zip` — Windows GUI (`ft8rs.exe`) + CLI (`ft8rs-cli.exe`)
+            - `ft8rs-macos-arm64.tar.gz` — macOS Apple Silicon (M1–M4) GUI (`ft8rs.app`) + CLI (`ft8rs-cli`)
+            - `ft8rs-macos-x86_64.tar.gz` — macOS Intel GUI (`ft8rs.app`) + CLI (`ft8rs-cli`)
+            - `ft8rs-linux-x86_64.tar.gz` — Linux CLI (`ft8rs-cli`)
+            - `ft8rs-web-ui.tar.gz` — FlexRadio Web 控制台（`web/` + `deploy.sh`，x86_64 / ARM64 通用，含实时 S 表、接收天线/RF 增益调节与默认控频锁）
 
             `ALLCALL7.TXT` is bundled next to the binaries for JTDX profile
             callsign filtering and can be updated in place.

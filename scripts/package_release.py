@@ -21,9 +21,13 @@ SEMVER = re.compile(
 )
 
 
-def build_metadata(env, platform):
-    if platform not in ("linux", "windows"):
-        raise ValueError("only Linux CLI and Windows CLI + GUI are packaged")
+def build_metadata(env, platform, arch=None):
+    if platform not in ("linux", "windows", "macos"):
+        raise ValueError("only Linux, Windows, and macOS packages are supported")
+    if arch is None:
+        arch = "arm64" if platform == "macos" else "x86_64"
+    if arch not in ("x86_64", "arm64"):
+        raise ValueError(f"unsupported architecture: {arch}")
     sha = env["GITHUB_SHA"]
     run_id = env["GITHUB_RUN_ID"]
     run_number = env["GITHUB_RUN_NUMBER"]
@@ -43,7 +47,7 @@ def build_metadata(env, platform):
         version = tag[1:]
     else:
         version = f"0.0.0-dev.{run_number}.g{sha[:12]}"
-    package_name = f"ft8rs-{platform}-x86_64"
+    package_name = f"ft8rs-{platform}-{arch}"
     archive_stem = package_name if release else f"{package_name}-{version}"
     return {
         "version": version,
@@ -58,6 +62,7 @@ def build_metadata(env, platform):
             f"{env['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
         ),
         "platform": platform,
+        "arch": arch,
         "package_name": package_name,
         "archive_name": archive_stem + (".zip" if platform == "windows" else ".tar.gz"),
     }
@@ -65,7 +70,10 @@ def build_metadata(env, platform):
 
 def readme_text(info):
     """Daily-use instructions for the binaries included on this platform."""
-    windows = info["platform"] == "windows"
+    platform = info["platform"]
+    arch = info.get("arch", "x86_64")
+    windows = platform == "windows"
+    macos = platform == "macos"
     cli = r".\ft8rs-cli.exe" if windows else "./ft8rs-cli"
     if windows:
         start = (
@@ -81,6 +89,25 @@ def readme_text(info):
             "   privacy settings if capture is unavailable.\n"
             "Use Settings > General > Language to select the UI language.\n"
         )
+        runtime_req = (
+            "These x86-64 builds require an x86-64-v3-capable CPU. This build uses\n"
+            "RustFFT and has no FFTW runtime dependency.\n\n"
+        )
+    elif macos:
+        start = (
+            "MACOS QUICK START\n"
+            "1. Extract the archive. Drag ft8rs.app to /Applications or run it in\n"
+            "   place; keep ALLCALL7.TXT beside ft8rs-cli for CLI use.\n"
+            "2. Because the app is unsigned, right-click ft8rs.app and choose Open\n"
+            "   on first launch (or clear quarantine with xattr -dr com.apple.quarantine ft8rs.app).\n"
+            "3. Allow microphone access for ft8.rs in System Settings > Privacy & Security.\n"
+            "4. In Settings > Audio, select your receiver input and press Play.\n"
+        )
+        cpu_note = "Apple Silicon (arm64)" if arch == "arm64" else "Intel (x86_64)"
+        runtime_req = (
+            f"This macOS {cpu_note} build requires macOS 10.15 or newer. It uses\n"
+            "RustFFT and has no FFTW runtime dependency.\n\n"
+        )
     else:
         start = (
             "LINUX QUICK START\n"
@@ -93,6 +120,10 @@ def readme_text(info):
             "4. Press Ctrl+C to stop monitoring.\n"
             "This archive contains the CLI. It requires the system ALSA runtime\n"
             "libraries and permission to access your audio input.\n"
+        )
+        runtime_req = (
+            "These x86-64 builds require an x86-64-v3-capable CPU. This build uses\n"
+            "RustFFT and has no FFTW runtime dependency.\n\n"
         )
     return (
         f"ft8.rs {info['version']} ({info['channel']})\n\n"
@@ -113,9 +144,8 @@ def readme_text(info):
         "input level. Ensure the signal is FT8 and synchronize the system\n"
         "clock. Allow a slot to finish before judging the first results.\n\n"
         "RUNTIME REQUIREMENTS\n"
-        "These x86-64 builds require an x86-64-v3-capable CPU. This build uses\n"
-        "RustFFT and has no FFTW runtime dependency.\n\n"
-        "HELP AND LICENSE\n"
+        + runtime_req
+        + "HELP AND LICENSE\n"
         f"User guide: https://github.com/{info['repository']}/blob/{info['commit']}/docs/USAGE.md\n"
         f"Run {cli} license for copyright and license notices.\n\n"
         "BUILD DETAILS\n"
@@ -124,18 +154,33 @@ def readme_text(info):
     )
 
 
-def package(root, info, output):
+def package(root, info, output, bin_dir=None, app_bundle=None):
     output.mkdir(parents=True, exist_ok=True)
-    windows = info["platform"] == "windows"
-    binaries = ["ft8rs.exe", "ft8rs-cli.exe"] if windows else ["ft8rs-cli"]
+    platform = info["platform"]
+    windows = platform == "windows"
+    macos = platform == "macos"
+    src_bin_dir = Path(bin_dir) if bin_dir is not None else (root / "target/release")
+    if windows:
+        binaries = ["ft8rs.exe", "ft8rs-cli.exe"]
+    elif macos:
+        binaries = ["ft8rs-cli"] if app_bundle is not None else ["ft8rs", "ft8rs-cli"]
+    else:
+        binaries = ["ft8rs-cli"]
+
     with tempfile.TemporaryDirectory(prefix="ft8rs-package-", dir=output) as work:
         staging = Path(work) / info["package_name"]
         staging.mkdir()
         for binary in binaries:
             destination = staging / binary
-            shutil.copy2(root / "target/release" / binary, destination)
+            shutil.copy2(src_bin_dir / binary, destination)
             if not windows:
                 destination.chmod(destination.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        if macos and app_bundle is not None:
+            bundle_dest = staging / "ft8rs.app"
+            shutil.copytree(Path(app_bundle), bundle_dest, symlinks=True)
+            app_exe = bundle_dest / "Contents/MacOS/ft8rs"
+            if app_exe.is_file():
+                app_exe.chmod(app_exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         shutil.copy2(root / "crates/ft8rs-core/ALLCALL7.TXT", staging / "ALLCALL7.TXT")
         (staging / "BUILD-INFO.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
         (staging / "README.txt").write_text(
@@ -157,15 +202,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     metadata = commands.add_parser("metadata")
-    metadata.add_argument("--platform", choices=("linux", "windows"), required=True)
+    metadata.add_argument("--platform", choices=("linux", "windows", "macos"), required=True)
+    metadata.add_argument("--arch", choices=("x86_64", "arm64"), default=None)
     metadata.add_argument("--output", type=Path, required=True)
     archive = commands.add_parser("package")
     archive.add_argument("--metadata", type=Path, required=True)
     archive.add_argument("--root", type=Path, default=Path.cwd())
     archive.add_argument("--output-dir", type=Path, default=Path("dist"))
+    archive.add_argument("--bin-dir", type=Path, default=None)
+    archive.add_argument("--app-bundle", type=Path, default=None)
     args = parser.parse_args()
     if args.command == "metadata":
-        info = build_metadata(os.environ, args.platform)
+        info = build_metadata(os.environ, args.platform, arch=args.arch)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
         if os.environ.get("GITHUB_OUTPUT"):
@@ -183,7 +231,7 @@ def main():
         print(info["version"])
     else:
         info = json.loads(args.metadata.read_text(encoding="utf-8"))
-        print(package(args.root, info, args.output_dir))
+        print(package(args.root, info, args.output_dir, bin_dir=args.bin_dir, app_bundle=args.app_bundle))
 
 
 if __name__ == "__main__":

@@ -135,6 +135,47 @@ class PackageReleaseTests(unittest.TestCase):
                 digest = hashlib.sha256(archive.read_bytes()).hexdigest()
                 self.assertEqual(Path(str(archive) + ".sha256").read_text(), f"{digest}  {archive.name}\n")
 
+    def test_macos_archives_include_app_bundle_and_cli(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_dir = root / "target/x86_64-apple-darwin/release"
+            bin_dir.mkdir(parents=True)
+            (bin_dir / "ft8rs-cli").write_bytes(b"macos-cli")
+            app_bundle = root / "dist/ft8rs.app"
+            (app_bundle / "Contents/MacOS").mkdir(parents=True)
+            (app_bundle / "Contents/MacOS/ft8rs").write_bytes(b"macos-gui")
+            (app_bundle / "Contents/Info.plist").write_bytes(b"<plist/>")
+            database = root / "crates/ft8rs-core/ALLCALL7.TXT"
+            database.parent.mkdir(parents=True)
+            database.write_bytes(b"allcall")
+            for arch in ("arm64", "x86_64"):
+                info = build_metadata(
+                    self.env(GITHUB_EVENT_NAME="push", GITHUB_REF_TYPE="tag", GITHUB_REF="refs/tags/v0.0.37", GITHUB_REF_NAME="v0.0.37"),
+                    "macos",
+                    arch=arch,
+                )
+                self.assertEqual(info["archive_name"], f"ft8rs-macos-{arch}.tar.gz")
+                archive = package(root, info, root / "dist", bin_dir=bin_dir, app_bundle=app_bundle)
+                prefix = info["package_name"] + "/"
+                with tarfile.open(archive) as contents:
+                    names = {m.name for m in contents if m.isfile()}
+                    self.assertTrue(contents.getmember(prefix + "ft8rs-cli").mode & 0o111)
+                    self.assertTrue(contents.getmember(prefix + "ft8rs.app/Contents/MacOS/ft8rs").mode & 0o111)
+                    readme = contents.extractfile(prefix + "README.txt").read().decode("utf-8")
+                self.assertEqual(
+                    names,
+                    {
+                        prefix + "ft8rs-cli",
+                        prefix + "ft8rs.app/Contents/MacOS/ft8rs",
+                        prefix + "ft8rs.app/Contents/Info.plist",
+                        prefix + "ALLCALL7.TXT",
+                        prefix + "BUILD-INFO.json",
+                        prefix + "README.txt",
+                    },
+                )
+                self.assertTrue(readme.isascii())
+                self.assertIn("MACOS QUICK START", readme)
+
 
 if __name__ == "__main__":
     unittest.main()

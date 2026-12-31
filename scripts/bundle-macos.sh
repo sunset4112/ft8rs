@@ -23,19 +23,22 @@ BUNDLE_ID="io.github.tallcode.ft8rs"
 PNG="crates/ft8rs-gui/assets/ft8rs.png"
 ALLCALL="crates/ft8rs-core/ALLCALL7.TXT"
 
-APP="dist/${APP_NAME}.app"
+APP="${APP_OUT:-dist/${APP_NAME}.app}"
 CONTENTS="$APP/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RES_DIR="$CONTENTS/Resources"
+BIN_DIR="${TARGET_DIR:-target/release}"
 
-VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo "0.0.0")"
+VERSION="${FT8RS_RELEASE_TAG:-$(git describe --tags --always --dirty 2>/dev/null || echo "0.0.0")}"
 # CFBundleShortVersionString must look like x.y.z; fall back when on an untagged
 # commit (which yields a hash).
 SHORT_VERSION="$(printf '%s' "$VERSION" | grep -Eo '^v?[0-9]+\.[0-9]+\.[0-9]+' | sed 's/^v//' || true)"
 [ -n "$SHORT_VERSION" ] || SHORT_VERSION="0.0.0"
 
-echo "==> Building release binary"
-cargo build --release -p ft8rs-gui
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+  echo "==> Building release binary"
+  cargo build --release -p ft8rs-gui
+fi
 
 echo "==> Generating .icns from $PNG"
 ICONSET="$(mktemp -d)/${APP_NAME}.iconset"
@@ -51,7 +54,7 @@ done
 echo "==> Assembling $APP"
 rm -rf "$APP"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
-cp "target/release/$BIN_NAME" "$MACOS_DIR/$BIN_NAME"
+cp "${BIN_DIR}/$BIN_NAME" "$MACOS_DIR/$BIN_NAME"
 chmod +x "$MACOS_DIR/$BIN_NAME"
 iconutil -c icns "$ICONSET" -o "$RES_DIR/${APP_NAME}.icns"
 rm -rf "$(dirname "$ICONSET")"
