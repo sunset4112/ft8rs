@@ -1,11 +1,13 @@
 //! Virtualized decode table and message highlighting.
 use eframe::egui::{self, Color32};
+use ft8rs_engine::dxcc::DxccLookup;
 
 use super::decode_log::{
     call_candidate, fill_target_context, separator_label, DecodeSource, DisplayItem,
 };
 use super::widgets::cap_height_sample;
 use super::{norm, Ft8rsApp};
+use crate::i18n::Locale;
 
 /// Slightly larger than WSJT-X's default 10 pt (~13.33 logical pixels at
 /// Windows' 96-DPI baseline), for easier reading in the receive log.
@@ -28,14 +30,28 @@ impl Ft8rsApp {
         const PAD: f32 = TABLE_PAD;
         let rect = ui.max_rect();
         let painter = ui.painter();
-        painter.text(
-            egui::pos2(rect.left() + PAD, rect.center().y),
-            egui::Align2::LEFT_CENTER,
+        let font = egui::FontId::monospace(DECODE_FONT_SIZE);
+        let header = if self.preferences.show_country {
+            format!(
+                "{:<6} {:>3} {:>5} {:>5}  {:<26} {}",
+                "UTC",
+                "dB",
+                "DT",
+                "Freq",
+                "Message",
+                self.locale.text("Country")
+            )
+        } else {
             format!(
                 "{:<6} {:>3} {:>5} {:>5}  {}",
                 "UTC", "dB", "DT", "Freq", "Message"
-            ),
-            egui::FontId::monospace(DECODE_FONT_SIZE),
+            )
+        };
+        painter.text(
+            egui::pos2(rect.left() + PAD, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            header,
+            font,
             ui.visuals().strong_text_color(),
         );
         // A subtle 1px hairline (the default widget stroke reads as too heavy).
@@ -64,6 +80,22 @@ impl Ft8rsApp {
             .y;
         let own_call = norm(&self.preferences.mycall);
         let target_call = norm(&self.preferences.hiscall);
+        let show_country = self.preferences.show_country;
+        let locale = self.locale;
+        let country_col_offset = ui
+            .painter()
+            .layout_no_wrap(
+                format!("{:<6} {:>3} {:>5} {:>5}  {:<26} ", "000000", "-00", "0.0", "1500", "X"),
+                font.clone(),
+                Color32::PLACEHOLDER,
+            )
+            .size()
+            .x;
+        let country_color = if dark {
+            Color32::from_rgb(0x67, 0xe8, 0xf9) // cyan-300
+        } else {
+            Color32::from_rgb(0x0e, 0x74, 0x90) // cyan-700
+        };
         // Match the WSJT-X detailed separator in both themes.
         let separator_bg = Color32::from_gray(if dark { 0xa2 } else { 0xd3 });
         // Compare-mode coloring only applies while listening.
@@ -119,7 +151,34 @@ impl Ft8rsApp {
                         font.clone(),
                         color,
                     );
-                    paint_decode_row(ui.painter(), rect, job, &highlights, color, ink_center_y);
+                    let text_right = paint_decode_row_end_x(
+                        ui.painter(),
+                        rect,
+                        job,
+                        &highlights,
+                        color,
+                        ink_center_y,
+                    );
+                    if show_country {
+                        let msg = row.tokens.join(" ");
+                        if let Some(entry) = DxccLookup::global().lookup_message(&msg) {
+                            let country = match locale {
+                                Locale::Chinese => entry.country_zh.as_str(),
+                                Locale::English => entry.country.as_str(),
+                            };
+                            let country_x = (rect.left() + TABLE_PAD + country_col_offset)
+                                .max(text_right + 12.0);
+                            paint_decode_country(
+                                ui.painter(),
+                                rect,
+                                country_x,
+                                country,
+                                font.clone(),
+                                country_color,
+                                ink_center_y,
+                            );
+                        }
+                    }
                     if resp.double_clicked() {
                         fill = Some((row.tokens.clone(), row.freq));
                     }
@@ -184,6 +243,7 @@ fn paint_decode_separator(
     painter.galley(pos, galley, color);
 }
 
+#[cfg(test)]
 fn paint_decode_row(
     painter: &egui::Painter,
     row: egui::Rect,
@@ -192,10 +252,22 @@ fn paint_decode_row(
     color: Color32,
     ink_center_y: f32,
 ) {
+    let _ = paint_decode_row_end_x(painter, row, job, highlights, color, ink_center_y);
+}
+
+fn paint_decode_row_end_x(
+    painter: &egui::Painter,
+    row: egui::Rect,
+    job: egui::text::LayoutJob,
+    highlights: &[DecodeHighlight],
+    color: Color32,
+    ink_center_y: f32,
+) -> f32 {
     use egui::emath::GuiRounding as _;
     use egui::text::CCursor;
 
     let galley = painter.layout_job(job);
+    let text_width = galley.size().x;
     let pixels_per_point = painter.pixels_per_point();
     let row = row.round_to_pixels(pixels_per_point);
     let pos = decode_text_origin(row, ink_center_y, pixels_per_point);
@@ -214,6 +286,28 @@ fn paint_decode_row(
         .round_to_pixels(pixels_per_point);
         painter.rect_filled(background, 0.0, highlight.background);
     }
+    painter.galley(pos, galley, color);
+    pos.x + text_width
+}
+
+fn paint_decode_country(
+    painter: &egui::Painter,
+    row: egui::Rect,
+    x: f32,
+    country: &str,
+    font: egui::FontId,
+    color: Color32,
+    ink_center_y: f32,
+) {
+    use egui::emath::GuiRounding as _;
+
+    if x >= row.right() - 6.0 {
+        return;
+    }
+    let pixels_per_point = painter.pixels_per_point();
+    let row = row.round_to_pixels(pixels_per_point);
+    let pos = egui::pos2(x, row.center().y - ink_center_y).round_to_pixels(pixels_per_point);
+    let galley = painter.layout_no_wrap(country.to_owned(), font, color);
     painter.galley(pos, galley, color);
 }
 

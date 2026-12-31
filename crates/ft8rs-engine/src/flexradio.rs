@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use ft8rs::stream::session::{StreamDecodeConfig, StreamDecodedWithProvenance};
 use ft8rs::stream::SlotTimestamp;
 
+use crate::protocol::EngineEvent;
 use crate::soundcard::{
     capture_now_ms, decode_capture_streaming_tagged, new_audio_inbox, record_dropped_block,
     set_capture_error, AudioCapture, AudioChunk, CaptureHealth, InputChannel,
@@ -39,6 +40,39 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(2500);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlexInputConfig {
+    pub host: Option<String>,
+    pub port: u16,
+    pub dax_channel: u8,
+    pub station: Option<String>,
+    pub freq_mhz: Option<f64>,
+    pub ant: String,
+    pub udp_bind: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlexConnectionInfo {
+    pub host: String,
+    pub port: u16,
+    pub label: String,
+    pub station: String,
+    pub dax_channel: u8,
+    pub slice_id: String,
+    pub slice_letter: String,
+    pub freq_mhz: String,
+    pub mode: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlexLiveSlice {
+    pub slice_id: String,
+    pub slice_letter: String,
+    pub freq_mhz: String,
+    pub mode: String,
+    pub dax_channel: u8,
+}
 
 #[derive(Clone, Debug)]
 pub struct FlexDecodeOptions {
@@ -159,7 +193,19 @@ pub fn query_flexradio(
     conn.query_clients_and_slices()
 }
 
-struct FlexStream {
+/// Discover FlexRadios via UDP 4992 and enrich each with live stations and slices over TCP.
+pub fn discover_flexradios_enriched(timeout: Duration) -> Result<Vec<FlexRadioInfo>, String> {
+    let mut radios = discover_flexradios(timeout)?;
+    for radio in &mut radios {
+        if let Ok((stations, slices)) = query_flexradio(&radio.ip, radio.port) {
+            radio.stations = stations;
+            radio.slices = slices;
+        }
+    }
+    Ok(radios)
+}
+
+pub(crate) struct FlexStream {
     stop: Arc<AtomicBool>,
     tcp_writer: Arc<Mutex<TcpStream>>,
     seq: Arc<AtomicU32>,
@@ -192,6 +238,23 @@ impl Drop for FlexStream {
 }
 
 fn start_flex_stream(options: &FlexDecodeOptions) -> Result<AudioCapture<FlexStream>, String> {
+    let cfg = FlexInputConfig {
+        host: options.host.clone(),
+        port: options.port,
+        dax_channel: options.dax_channel,
+        station: options.station.clone(),
+        freq_mhz: options.freq_mhz,
+        ant: options.ant.clone(),
+        udp_bind: options.udp_bind.clone(),
+    };
+    start_flex_stream_observed(&cfg, options.channel, None)
+}
+
+pub(crate) fn start_flex_stream_observed(
+    options: &FlexInputConfig,
+    channel: InputChannel,
+    on_event: Option<Arc<dyn Fn(EngineEvent) + Send + Sync>>,
+) -> Result<AudioCapture<FlexStream>, String> {
     if !(1..=8).contains(&options.dax_channel) {
         return Err(format!(
             "invalid DAX channel {} (expected 1..=8)",
@@ -202,9 +265,9 @@ fn start_flex_stream(options: &FlexDecodeOptions) -> Result<AudioCapture<FlexStr
         return Err("--freq and --station cannot be used together".to_owned());
     }
     if let Some(freq) = options.freq_mhz {
-        if !freq.is_finite() || !(0.03..=54.0).contains(&freq) {
+        if !freq.is_finite() || !(0.03..=60.0).contains(&freq) {
             return Err(format!(
-                "invalid --freq {freq} MHz (expected 0.03..=54.0 MHz)"
+                "invalid --freq {freq} MHz (expected 0.03..=60.0 MHz)"
             ));
         }
     }
@@ -217,13 +280,14 @@ fn start_flex_stream(options: &FlexDecodeOptions) -> Result<AudioCapture<FlexStr
         slices.iter().cloned().map(|s| (s.index, s)).collect();
     let mut created_slice = None;
     let mut target_client_handle = None;
-    let mut initial_slice_state: Option<(String, String, String, u8)> = None;
+    let mut initial_slice_state: Option<(String, String, String, String, u8)> = None;
+    let resolved_station: String;
     let mode_summary;
 
     if let Some(freq) = options.freq_mhz {
         conn.send_command("client gui")?;
-        conn.send_command("client program ft8rs-cli")?;
-        conn.send_command("client station ft8rs-cli")?;
+        conn.send_command("client program ft8rs")?;
+        conn.send_command("client station ft8rs")?;
         let (_, slice_msg, _) = conn.send_command(&format!(
             "slice create freq={freq:.6} ant={} mode=DIGU",
             options.ant
@@ -235,11 +299,16 @@ fn start_flex_stream(options: &FlexDecodeOptions) -> Result<AudioCapture<FlexStr
             options.dax_channel
         ))?;
         let freq_str = format!("{freq:.6}");
+        let letter = if slice_idx < 26 {
+            ((b'A' + slice_idx) as char).to_string()
+        } else {
+            slice_idx.to_string()
+        };
         slices_map.insert(
             slice_idx,
             FlexSliceInfo {
                 index: slice_idx,
-                letter: slice_idx.to_string(),
+                letter: letter.clone(),
                 freq_mhz: freq_str.clone(),
                 mode: "DIGU".to_owned(),
                 dax: options.dax_channel,
@@ -249,10 +318,12 @@ fn start_flex_stream(options: &FlexDecodeOptions) -> Result<AudioCapture<FlexStr
         );
         initial_slice_state = Some((
             slice_idx.to_string(),
+            letter,
             freq_str.clone(),
             "DIGU".to_owned(),
             options.dax_channel,
         ));
+        resolved_station = "ft8rs".to_owned();
         mode_summary = format!("standalone slice {slice_idx} ({freq_str} MHz DIGU)");
     } else {
         let Some(client) = select_target_client(
@@ -269,6 +340,7 @@ fn start_flex_stream(options: &FlexDecodeOptions) -> Result<AudioCapture<FlexStr
         };
         conn.send_command(&format!("client bind client_id={}", client.client_id))?;
         target_client_handle = Some(client.handle.clone());
+        resolved_station = client.station.clone();
 
         let matching_slice = slices.iter().find(|s| {
             s.in_use
@@ -283,6 +355,7 @@ fn start_flex_stream(options: &FlexDecodeOptions) -> Result<AudioCapture<FlexStr
                     s.letter.clone()
                 };
                 initial_slice_state = Some((
+                    s.index.to_string(),
                     label,
                     s.freq_mhz.clone(),
                     s.mode.clone(),
@@ -300,10 +373,14 @@ fn start_flex_stream(options: &FlexDecodeOptions) -> Result<AudioCapture<FlexStr
         };
     }
 
-    let udp = UdpSocket::bind(&options.udp_bind).map_err(|err| {
+    let udp_bind = if options.udp_bind.trim().is_empty() {
+        "0.0.0.0:0"
+    } else {
+        options.udp_bind.as_str()
+    };
+    let udp = UdpSocket::bind(udp_bind).map_err(|err| {
         format!(
-            "failed to bind local UDP socket '{}': {err}",
-            options.udp_bind
+            "failed to bind local UDP socket '{udp_bind}': {err}"
         )
     })?;
     udp.set_read_timeout(Some(Duration::from_millis(200)))
@@ -324,6 +401,26 @@ fn start_flex_stream(options: &FlexDecodeOptions) -> Result<AudioCapture<FlexStr
         "Connected to FlexRadio {discovered_label}({host}:{port}), {mode_summary}, DAX {} -> stream 0x{stream_id:08X} on UDP :{local_port}",
         options.dax_channel
     );
+
+    if let Some(cb) = &on_event {
+        let (slice_id, slice_letter, freq_mhz, mode) = match &initial_slice_state {
+            Some((id, letter, freq, mode, _)) => {
+                (id.clone(), letter.clone(), freq.clone(), mode.clone())
+            }
+            None => (String::new(), String::new(), String::new(), String::new()),
+        };
+        cb(EngineEvent::FlexConnected(FlexConnectionInfo {
+            host: host.clone(),
+            port,
+            label: discovered_label.trim().to_owned(),
+            station: resolved_station,
+            dax_channel: options.dax_channel,
+            slice_id,
+            slice_letter,
+            freq_mhz,
+            mode,
+        }));
+    }
 
     let (reader_stream, seq_val) = conn.into_parts();
     let tcp_writer = Arc::new(Mutex::new(
@@ -347,11 +444,12 @@ fn start_flex_stream(options: &FlexDecodeOptions) -> Result<AudioCapture<FlexStr
         created_slice,
         options.dax_channel,
         initial_slice_state,
+        on_event,
     );
     let udp_thread = spawn_udp_audio_thread(
         udp,
         stream_id,
-        options.channel,
+        channel,
         tx,
         Arc::clone(&stop),
         Arc::clone(&health),
@@ -379,6 +477,7 @@ fn start_flex_stream(options: &FlexDecodeOptions) -> Result<AudioCapture<FlexStr
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_tcp_monitor_thread(
     reader_stream: TcpStream,
     tcp_writer: Arc<Mutex<TcpStream>>,
@@ -390,7 +489,8 @@ fn spawn_tcp_monitor_thread(
     target_client_handle: Option<String>,
     created_slice: Option<u8>,
     dax_channel: u8,
-    mut last_slice_state: Option<(String, String, String, u8)>,
+    mut last_slice_state: Option<(String, String, String, String, u8)>,
+    on_event: Option<Arc<dyn Fn(EngineEvent) + Send + Sync>>,
 ) -> JoinHandle<()> {
     let stream_prefix_upper = format!("stream 0x{stream_id:08X}");
     let stream_prefix_lower = format!("stream 0x{stream_id:08x}");
@@ -446,6 +546,7 @@ fn spawn_tcp_monitor_thread(
                                             s.letter.clone()
                                         };
                                         let next_state = (
+                                            s.index.to_string(),
                                             label,
                                             s.freq_mhz.clone(),
                                             s.mode.clone(),
@@ -454,11 +555,20 @@ fn spawn_tcp_monitor_thread(
                                         if last_slice_state.as_ref() != Some(&next_state) {
                                             eprintln!(
                                                 "FlexRadio slice update: slice {} ({} MHz {}) DAX {}",
-                                                next_state.0,
                                                 next_state.1,
                                                 next_state.2,
-                                                next_state.3
+                                                next_state.3,
+                                                next_state.4
                                             );
+                                            if let Some(cb) = &on_event {
+                                                cb(EngineEvent::FlexSliceUpdated(FlexLiveSlice {
+                                                    slice_id: next_state.0.clone(),
+                                                    slice_letter: next_state.1.clone(),
+                                                    freq_mhz: next_state.2.clone(),
+                                                    mode: next_state.3.clone(),
+                                                    dax_channel: next_state.4,
+                                                }));
+                                            }
                                             last_slice_state = Some(next_state);
                                         }
                                     }

@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 use ft8rs::stream::session::DecodeProfile;
-use ft8rs_engine::protocol::{DxContextSnapshot, EngineCommand, EngineEvent, EngineStatus};
+use ft8rs_engine::protocol::{
+    DecodeStage, DxContextSnapshot, EngineCommand, EngineEvent, EngineStatus,
+};
+use ft8rs_engine::pskreporter::PskReporterClient;
 use ft8rs_engine::reconfig::{plan_reconfig, EngineState};
 use ft8rs_engine::soundcard::SoundcardDeviceInfo;
 use ft8rs_engine::EngineHandle;
@@ -24,6 +27,7 @@ mod decode_table;
 mod dialogs;
 mod menu;
 mod preferences;
+mod quickbar;
 mod settings_view;
 mod widgets;
 
@@ -31,6 +35,7 @@ use decode_log::{external_decode_row, local_decode_row, DecodeLog};
 use dialogs::DialogFocus;
 use menu::{profile_label, NativeMenu};
 use preferences::{parse_port, Preferences, SettingsTab};
+use quickbar::FlexUiState;
 
 /// Cooperative input budget; final batch compaction happens once afterwards.
 const EVENT_BUDGET: Duration = Duration::from_millis(2);
@@ -107,6 +112,10 @@ pub struct Ft8rsApp {
     udp_in: Option<crate::wsjtx_udp::UdpIn>,
     udp_in_dirty: bool,
     current_band: CurrentBand,
+    // FlexRadio direct control / passive VITA-49 S-meter UI state.
+    flex_ui: FlexUiState,
+    // PSKReporter background IPFIX uploader.
+    pskr: Arc<PskReporterClient>,
 }
 
 impl Ft8rsApp {
@@ -143,6 +152,16 @@ impl Ft8rsApp {
             cc.egui_ctx
                 .load_texture("logo", color, egui::TextureOptions::LINEAR)
         });
+
+        let meter_ctx = cc.egui_ctx.clone();
+        let flex_ui = FlexUiState::new(Some(Arc::new(move || meter_ctx.request_repaint())));
+        let pskr = Arc::new(PskReporterClient::new(format!(
+            "ft8.rs {}",
+            env!("FT8RS_VERSION")
+        )));
+        if let Ok(cfg) = preferences.pskr_config() {
+            pskr.update_config(cfg);
+        }
 
         Self {
             debug_info: DebugInfo::new(recorder),
@@ -187,6 +206,8 @@ impl Ft8rsApp {
             udp_in: None,
             udp_in_dirty: true,
             current_band: CurrentBand::default(),
+            flex_ui,
+            pskr,
         }
     }
 
@@ -264,6 +285,9 @@ impl Ft8rsApp {
     /// A change that discards DX intel (target switch) is deferred to a confirm
     /// dialog instead of applied immediately.
     fn apply_if_changed(&mut self) {
+        if let Ok(cfg) = self.preferences.pskr_config() {
+            self.pskr.update_config(cfg);
+        }
         if self.preferences.invalid_monitor_settings_page().is_some() {
             return;
         }
@@ -310,6 +334,7 @@ impl Ft8rsApp {
             };
             self.current_band.observe(status);
         }
+        let fallback_dial_hz = self.preferences.pskr_fallback_dial_hz().unwrap_or(0);
         let mut batch = self.decode_log.batch(
             self.preferences.udp_in_tol,
             self.preferences.display_filters,
@@ -370,13 +395,57 @@ impl Ft8rsApp {
                 }
                 EngineEvent::CaptureSelectionRejected { .. } => {}
                 EngineEvent::Decode(record) => {
+                    if record.stage == DecodeStage::Final {
+                        let dial_hz = self
+                            .flex_ui
+                            .dial_freq_hz
+                            .or_else(|| self.current_band.latest_frequency_hz())
+                            .unwrap_or(fallback_dial_hz);
+                        let flow_ts = record
+                            .timestamp
+                            .unix_seconds_utc()
+                            .filter(|&s| s >= 0)
+                            .map(|s| s as u32)
+                            .unwrap_or_else(|| {
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs() as u32
+                            });
+                        self.pskr.record_decode(
+                            &record.row.msg,
+                            record.row.freq,
+                            record.row.snr,
+                            flow_ts,
+                            dial_hz,
+                        );
+                    }
                     let mut row = local_decode_row(record);
-                    row.slot_band = self.current_band.name_at_slot(
-                        row.slot.utc_slot,
-                        self.clock_boundary.map(|(observed, _)| observed),
-                    );
+                    row.slot_band = self
+                        .current_band
+                        .name_at_slot(
+                            row.slot.utc_slot,
+                            self.clock_boundary.map(|(observed, _)| observed),
+                        )
+                        .or_else(|| {
+                            self.flex_ui
+                                .dial_freq_hz
+                                .and_then(crate::bands::band_name)
+                        });
                     row.slot.clock_segment = self.clock_segment;
                     batch.insert(row);
+                }
+                EngineEvent::FlexConnected(info) => {
+                    self.flex_ui.on_flex_connected(info);
+                    if let Some(hz) = self.flex_ui.dial_freq_hz {
+                        self.pskr.set_dial_freq_hz(hz);
+                    }
+                }
+                EngineEvent::FlexSliceUpdated(update) => {
+                    self.flex_ui.on_flex_slice_updated(update);
+                    if let Some(hz) = self.flex_ui.dial_freq_hz {
+                        self.pskr.set_dial_freq_hz(hz);
+                    }
                 }
                 EngineEvent::ClockDiscontinuity { at_ms, observed } => {
                     self.clock_segment += 1;
@@ -506,6 +575,7 @@ impl eframe::App for Ft8rsApp {
         self.sync_udp_in(ctx);
         self.pump_menu();
         self.pump_events(ctx);
+        self.pump_flex_ui(ctx);
         self.pump_clock_sync();
         match self.debug_info.poll() {
             Ok(Some(path)) if self.debug_info.active() => self.debug_result = Some(Ok(path)),
@@ -586,6 +656,12 @@ impl eframe::App for Ft8rsApp {
         // zero inner margin so they reach the window edge; padding is internal.
         let zero =
             egui::Frame::central_panel(&ctx.global_style()).inner_margin(egui::Margin::same(0));
+        egui::Panel::top("quickbar")
+            .frame(
+                egui::Frame::side_top_panel(&ctx.global_style())
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
+            .show(ui, |ui| self.top_quickbar(ui));
         egui::Panel::top("table_header")
             .exact_size(Self::row_height(&ctx) + 8.0)
             .frame(zero)
@@ -711,6 +787,7 @@ mod tests {
             submitted_state: Some(EngineState {
                 device: None,
                 channel: InputChannel::Mono,
+                flex: None,
                 config: StreamDecodeConfig::default(),
                 udp: None,
             }),

@@ -86,6 +86,20 @@ impl CurrentBand {
             .flatten()
     }
 
+    pub(crate) fn latest_frequency_hz(&self) -> Option<u64> {
+        let now = Instant::now();
+        let mut active = self
+            .sources
+            .values()
+            .filter(|source| now.saturating_duration_since(source.received) < STATUS_LIFETIME);
+        let hz = active.next()?.frequency_hz;
+        if hz != 0 && active.all(|source| source.frequency_hz == hz) {
+            Some(hz)
+        } else {
+            None
+        }
+    }
+
     #[cfg(test)]
     fn name(&self) -> Option<&'static str> {
         let mut sources = self.sources.values();
@@ -98,7 +112,7 @@ impl CurrentBand {
     }
 }
 
-fn band_name(hz: u64) -> Option<&'static str> {
+pub(crate) fn band_name(hz: u64) -> Option<&'static str> {
     // ADIF names and inclusive frequency limits used by WSJT-X's Bands model.
     Some(match hz {
         135_700..=137_800 => "2190m",

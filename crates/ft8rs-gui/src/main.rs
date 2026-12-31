@@ -108,7 +108,7 @@ fn run_gui(
     recorder: Arc<debug_info::Recorder>,
 ) -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([820.0, 760.0])
+        .with_inner_size([1020.0, 760.0])
         .with_min_inner_size([480.0, 440.0])
         .with_title(APP_NAME)
         .with_app_id(APP_ID);

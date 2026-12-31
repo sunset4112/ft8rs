@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 
 use ft8rs::stream::session::{DecodeProfile, StreamDecodeConfig};
 
+use crate::flexradio::FlexInputConfig;
 use crate::report::UdpConfig;
 use crate::soundcard::InputChannel;
 
@@ -47,6 +48,8 @@ pub struct EngineState {
     pub device: Option<String>,
     /// Which physical channel of a multi-channel device feeds the decoder.
     pub channel: InputChannel,
+    /// Optional direct FlexRadio SmartSDR VITA-49 DAX audio input (overrides `device`).
+    pub flex: Option<FlexInputConfig>,
     pub config: StreamDecodeConfig,
     pub udp: Option<UdpConfig>,
 }
@@ -165,7 +168,7 @@ pub fn plan_reconfig(old: &EngineState, new: &EngineState) -> ReconfigOutcome {
     // decode state (S1..S6) are preserved: only the capture path restarts and
     // re-aligns. The channel selection lives here because it can only change by
     // reopening the cpal stream (its extractor is baked into the input callback).
-    if old.device != new.device || old.channel != new.channel {
+    if old.device != new.device || old.channel != new.channel || old.flex != new.flex {
         out.restart_capture = true;
         out.reset.insert(StateBucket::Capture);
     }
@@ -217,6 +220,7 @@ mod tests {
         EngineState {
             device: Some("0".to_string()),
             channel: InputChannel::Left,
+            flex: None,
             config: StreamDecodeConfig::default(),
             udp: None,
         }
@@ -282,6 +286,25 @@ mod tests {
         let old = base();
         let mut new = base();
         new.channel = InputChannel::Right;
+        let out = plan_reconfig(&old, &new);
+        assert!(out.restart_capture);
+        assert!(!out.rebuild_session);
+        assert_eq!(out.reset, buckets(&[StateBucket::Capture]));
+    }
+
+    #[test]
+    fn flex_change_restarts_capture_only() {
+        let old = base();
+        let mut new = base();
+        new.flex = Some(FlexInputConfig {
+            host: Some("10.20.21.11".to_owned()),
+            port: 4992,
+            dax_channel: 1,
+            station: None,
+            freq_mhz: None,
+            ant: "ANT1".to_owned(),
+            udp_bind: "0.0.0.0:0".to_owned(),
+        });
         let out = plan_reconfig(&old, &new);
         assert!(out.restart_capture);
         assert!(!out.rebuild_session);

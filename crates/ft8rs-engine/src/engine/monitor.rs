@@ -1,16 +1,18 @@
 //! Capture control, UTC alignment, and live reconfiguration at slot boundaries.
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ft8rs::stream::session::{DecodeProfile, StreamDecodeConfig};
 
 use crate::events::GuiEvents;
+use crate::flexradio::{start_flex_stream_observed, FlexStream};
 use crate::protocol::{CapturedSlot, EngineCommand, EngineEvent, EngineStatus};
 use crate::reconfig::{plan_reconfig, EngineState, StateBucket};
 use crate::report::{UdpConfig, UdpOutput};
 use crate::soundcard::{
-    capture_now_ms, peak_level, start_input_stream, AudioCapture, CaptureRecvError, InputChannel,
+    capture_now_ms, peak_level, start_input_stream, AudioCapture, CaptureRecvError,
     PeriodAccumulator, SlotStage, CAPTURE_TIMEOUT,
 };
 
@@ -84,13 +86,43 @@ impl CaptureClock {
     }
 }
 
+#[allow(dead_code)]
+enum ActiveStream {
+    Soundcard(cpal::Stream),
+    Flex(FlexStream),
+}
+
 pub(super) fn run_monitor(
     cmd_rx: &Receiver<EngineCommand>,
     event_tx: &GuiEvents,
     id: u64,
     state: EngineState,
 ) -> MonitorExit {
-    run_monitor_with(cmd_rx, event_tx, id, state, start_input_stream)
+    let flex_events = event_tx.clone();
+    run_monitor_with(cmd_rx, event_tx, id, state, move |desired| {
+        if let Some(flex_cfg) = &desired.flex {
+            let tx = flex_events.clone();
+            let cap = start_flex_stream_observed(
+                flex_cfg,
+                desired.channel,
+                Some(Arc::new(move |evt| tx.send(evt))),
+            )?;
+            Ok(AudioCapture {
+                stream: ActiveStream::Flex(cap.stream),
+                rx: cap.rx,
+                format: cap.format,
+                device_name: cap.device_name,
+            })
+        } else {
+            let cap = start_input_stream(desired.device.as_deref(), desired.channel)?;
+            Ok(AudioCapture {
+                stream: ActiveStream::Soundcard(cap.stream),
+                rx: cap.rx,
+                format: cap.format,
+                device_name: cap.device_name,
+            })
+        }
+    })
 }
 
 fn run_monitor_with<S>(
@@ -98,7 +130,7 @@ fn run_monitor_with<S>(
     event_tx: &GuiEvents,
     id: u64,
     mut state: EngineState,
-    mut open_input: impl FnMut(Option<&str>, InputChannel) -> Result<AudioCapture<S>, String>,
+    mut open_input: impl FnMut(&EngineState) -> Result<AudioCapture<S>, String>,
 ) -> MonitorExit {
     let mut udp = build_udp(state.udp.as_ref(), event_tx);
 
@@ -107,7 +139,7 @@ fn run_monitor_with<S>(
         mut rx,
         mut format,
         mut device_name,
-    } = match open_input(state.device.as_deref(), state.channel) {
+    } = match open_input(&state) {
         Ok(parts) => parts,
         Err(err) => return MonitorExit::CaptureFailed(err),
     };
@@ -279,7 +311,7 @@ fn run_monitor_with<S>(
                         if outcome.restart_capture {
                             // Open the new device *before* dropping the working one, so
                             // a failed switch keeps the current capture running.
-                            match open_input(new_state.device.as_deref(), new_state.channel) {
+                            match open_input(&new_state) {
                                 Ok(capture) => {
                                     let _ = dec_cmd_tx.send(DecodeCmd::InvalidateWorkerHistory);
                                     drop(stream);
@@ -311,6 +343,7 @@ fn run_monitor_with<S>(
                                     });
                                     new_state.device = state.device.clone();
                                     new_state.channel = state.channel;
+                                    new_state.flex = state.flex.clone();
                                     outcome.restart_capture = false;
                                     outcome.reset.remove(&StateBucket::Capture);
                                 }
@@ -466,7 +499,7 @@ fn effective_config(config: &StreamDecodeConfig) -> StreamDecodeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::soundcard::failed_capture;
+    use crate::soundcard::{failed_capture, InputChannel};
     use std::cell::Cell;
     use std::sync::mpsc;
 
@@ -490,10 +523,11 @@ mod tests {
             EngineState {
                 device: None,
                 channel: InputChannel::Mono,
+                flex: None,
                 config: StreamDecodeConfig::default(),
                 udp: None,
             },
-            |_, _| {
+            |_| {
                 Ok(failed_capture(
                     stream
                         .take()

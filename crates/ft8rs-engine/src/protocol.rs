@@ -192,6 +192,10 @@ pub enum EngineEvent {
         sample_rate: u32,
     },
     DxContext(DxContextSnapshot),
+    /// Connected to a FlexRadio DAX RX audio stream.
+    FlexConnected(crate::flexradio::FlexConnectionInfo),
+    /// Active FlexRadio slice changed frequency, mode, or DAX assignment.
+    FlexSliceUpdated(crate::flexradio::FlexLiveSlice),
     /// What a just-applied `ApplyState` actually did (level + reset/migrate buckets).
     Reconfigured(ReconfigOutcome),
     Error(String),

@@ -56,6 +56,8 @@ fn headless_app() -> Ft8rsApp {
         udp_in: None,
         udp_in_dirty: false,
         current_band: CurrentBand::default(),
+        flex_ui: FlexUiState::default(),
+        pskr: Arc::new(PskReporterClient::new("ft8.rs-test")),
     }
 }
 

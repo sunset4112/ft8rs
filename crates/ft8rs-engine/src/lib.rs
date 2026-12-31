@@ -4,10 +4,14 @@
 //! sinks (UDP decode reports), built on top of the UI-independent `ft8rs` core.
 //! Offline WAV decoding stays in the core crate; this crate is for live monitor.
 
+pub mod dxcc;
 pub mod engine;
 mod events;
+pub mod flexcontrol;
+pub mod flexmeter;
 pub mod flexradio;
 pub mod protocol;
+pub mod pskreporter;
 pub mod reconfig;
 pub mod report;
 pub mod soundcard;
@@ -23,6 +27,7 @@ pub use soundcard::{
 };
 
 pub use flexradio::{
-    decode_flexradio_streaming_tagged, discover_flexradios, query_flexradio, FlexClientInfo,
-    FlexDecodeOptions, FlexRadioInfo, FlexSliceInfo, DEFAULT_FLEX_PORT,
+    decode_flexradio_streaming_tagged, discover_flexradios, discover_flexradios_enriched,
+    query_flexradio, FlexClientInfo, FlexConnectionInfo, FlexDecodeOptions, FlexInputConfig,
+    FlexLiveSlice, FlexRadioInfo, FlexSliceInfo, DEFAULT_FLEX_PORT,
 };

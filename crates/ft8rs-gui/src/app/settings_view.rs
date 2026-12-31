@@ -14,7 +14,7 @@ use crate::i18n::{Language, Locale};
 use super::decode_log::DecodeSource;
 use super::decode_table::source_color;
 use super::menu::{profile_label, MENU_PROFILES};
-use super::preferences::SettingsTab;
+use super::preferences::{AudioSource, FlexMode, SettingsTab};
 use super::widgets::{callsign_field, centered_text_edit, grid_field};
 use super::Ft8rsApp;
 
@@ -187,8 +187,102 @@ impl Ft8rsApp {
             }
             SettingsTab::Audio => {
                 section_heading(ui, tr("Audio"));
+                let mut flex_target_changed = false;
                 settings_form(ui, |ui| {
-                    commit |= setting_row(ui, tr("Input device"), |ui| self.device_combo(ui));
+                    commit |= setting_row(ui, tr("Audio source"), |ui| {
+                        let before = self.preferences.audio_source;
+                        egui::ComboBox::from_id_salt("audio_source")
+                            .width(ui.available_width())
+                            .truncate()
+                            .selected_text(match self.preferences.audio_source {
+                                AudioSource::Soundcard => tr("Soundcard"),
+                                AudioSource::FlexRadio => tr("FlexRadio Network (DAX)"),
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.preferences.audio_source,
+                                    AudioSource::Soundcard,
+                                    tr("Soundcard"),
+                                );
+                                ui.selectable_value(
+                                    &mut self.preferences.audio_source,
+                                    AudioSource::FlexRadio,
+                                    tr("FlexRadio Network (DAX)"),
+                                );
+                            });
+                        self.preferences.audio_source != before
+                    });
+
+                    if self.preferences.audio_source == AudioSource::Soundcard {
+                        commit |= setting_row(ui, tr("Input device"), |ui| self.device_combo(ui));
+                    } else {
+                        commit |= setting_row(ui, tr("Connection mode"), |ui| {
+                            let before = self.preferences.flex_mode;
+                            egui::ComboBox::from_id_salt("flex_mode")
+                                .width(ui.available_width())
+                                .truncate()
+                                .selected_text(match self.preferences.flex_mode {
+                                    FlexMode::MultiFlex => tr("MultiFLEX (follow SmartSDR)"),
+                                    FlexMode::Standalone => tr("Standalone (headless slice)"),
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.preferences.flex_mode,
+                                        FlexMode::MultiFlex,
+                                        tr("MultiFLEX (follow SmartSDR)"),
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.preferences.flex_mode,
+                                        FlexMode::Standalone,
+                                        tr("Standalone (headless slice)"),
+                                    );
+                                });
+                            self.preferences.flex_mode != before
+                        });
+                        let host_changed = setting_row(ui, tr("Radio host"), |ui| {
+                            centered_text_edit(ui, &mut self.preferences.flex_host, f32::INFINITY)
+                                .on_hover_text(tr("Leave empty for LAN auto-discovery"))
+                                .lost_focus()
+                        });
+                        let port_changed = setting_row(ui, tr("Port"), |ui| {
+                            text_field(ui, &mut self.preferences.flex_port)
+                        });
+                        let dax_changed = setting_row(ui, tr("DAX channel"), |ui| {
+                            let before = self.preferences.flex_dax_channel;
+                            egui::ComboBox::from_id_salt("flex_dax_channel")
+                                .width(ui.available_width())
+                                .selected_text(format!("DAX {}", self.preferences.flex_dax_channel))
+                                .show_ui(ui, |ui| {
+                                    for ch in 1..=8u8 {
+                                        ui.selectable_value(
+                                            &mut self.preferences.flex_dax_channel,
+                                            ch,
+                                            format!("DAX {ch}"),
+                                        );
+                                    }
+                                });
+                            self.preferences.flex_dax_channel != before
+                        });
+                        if self.preferences.flex_mode == FlexMode::MultiFlex {
+                            let station_changed =
+                                setting_row(ui, tr("Station (optional)"), |ui| {
+                                    text_field(ui, &mut self.preferences.flex_station)
+                                });
+                            flex_target_changed |= station_changed;
+                            commit |= station_changed;
+                        } else {
+                            commit |= setting_row(ui, tr("Initial freq (MHz)"), |ui| {
+                                text_field(ui, &mut self.preferences.flex_freq_mhz)
+                            });
+                            commit |= setting_row(ui, tr("RX antenna"), |ui| {
+                                callsign_field(ui, &mut self.preferences.flex_ant, f32::INFINITY)
+                                    .lost_focus()
+                            });
+                        }
+                        flex_target_changed |= host_changed || port_changed || dax_changed;
+                        commit |= host_changed || port_changed || dax_changed;
+                    }
+
                     commit |= setting_row(ui, tr("Channel"), |ui| {
                         let before = self.preferences.input_channel;
                         egui::ComboBox::from_id_salt("input_channel")
@@ -225,6 +319,124 @@ impl Ft8rsApp {
                         self.preferences.input_channel != before
                     });
                 });
+
+                if self.preferences.audio_source == AudioSource::FlexRadio {
+                    let vctx = ui.ctx().clone();
+                    let scanning = self.flex_ui.scan_rx.is_some();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !scanning,
+                                egui::Button::new(if scanning {
+                                    tr("Scanning…")
+                                } else {
+                                    tr("Scan LAN radios")
+                                }),
+                            )
+                            .clicked()
+                        {
+                            self.trigger_flex_scan(&vctx, false);
+                        }
+                        if ui
+                            .add_enabled(
+                                !scanning && !self.preferences.flex_host.trim().is_empty(),
+                                egui::Button::new(tr("Query host")),
+                            )
+                            .clicked()
+                        {
+                            self.trigger_flex_scan(&vctx, true);
+                        }
+                    });
+                    if let Some(err) = &self.flex_ui.scan_error {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err).small().color(ui.visuals().error_fg_color),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if !self.flex_ui.discovered.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(tr("Discovered radios")).small().strong());
+                        let mut picked: Option<(String, u16, Option<String>, Option<u8>)> = None;
+                        for radio in &self.flex_ui.discovered {
+                            egui::Frame::group(ui.style())
+                                .inner_margin(egui::Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let title = if radio.nickname.is_empty() {
+                                            format!("{} ({}:{})", radio.model, radio.ip, radio.port)
+                                        } else {
+                                            format!(
+                                                "{} '{}' ({}:{})",
+                                                radio.model, radio.nickname, radio.ip, radio.port
+                                            )
+                                        };
+                                        ui.label(RichText::new(title).small().strong());
+                                        if ui.small_button(tr("Use this radio")).clicked() {
+                                            picked = Some((radio.ip.clone(), radio.port, None, None));
+                                        }
+                                    });
+                                    for st in &radio.stations {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "  Station: {} ({})",
+                                                st.station, st.program
+                                            ))
+                                            .small()
+                                            .weak(),
+                                        );
+                                    }
+                                    for sl in &radio.slices {
+                                        let station_name = radio
+                                            .stations
+                                            .iter()
+                                            .find(|c| c.handle.eq_ignore_ascii_case(&sl.client_handle))
+                                            .map(|c| c.station.clone());
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "  Slice {}: {} MHz {} (DAX {})",
+                                                    sl.letter, sl.freq_mhz, sl.mode, sl.dax
+                                                ))
+                                                .small(),
+                                            );
+                                            if sl.dax >= 1
+                                                && sl.dax <= 8
+                                                && ui.small_button(tr("Use slice")).clicked()
+                                            {
+                                                picked = Some((
+                                                    radio.ip.clone(),
+                                                    radio.port,
+                                                    station_name,
+                                                    Some(sl.dax),
+                                                ));
+                                            }
+                                        });
+                                    }
+                                });
+                        }
+                        if let Some((ip, port, station, dax)) = picked {
+                            self.preferences.flex_host = ip;
+                            self.preferences.flex_port = port.to_string();
+                            if let Some(st) = station {
+                                self.preferences.flex_station = st;
+                            }
+                            if let Some(ch) = dax {
+                                self.preferences.flex_dax_channel = ch;
+                            }
+                            self.flex_ui.connected_host.clear();
+                            flex_target_changed = true;
+                            commit = true;
+                        }
+                    }
+                    if flex_target_changed {
+                        self.flex_ui.connected_host.clear();
+                        self.sync_flex_meter_target();
+                        self.trigger_flex_refresh(&vctx);
+                    }
+                    ui.add_space(4.0);
+                }
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     ui.label(tr("Input level"));
@@ -362,6 +574,86 @@ impl Ft8rsApp {
                         text_field(ui, &mut self.preferences.udp_port)
                     });
                 });
+
+                section_heading(ui, tr("PSKReporter Upload"));
+                ui.push_id("pskreporter_form", |ui| {
+                    settings_form(ui, |ui| {
+                        commit |= setting_row(ui, tr("Enable PSKReporter"), |ui| {
+                            ui.add(egui::Checkbox::without_text(
+                                &mut self.preferences.pskr_enabled,
+                            ))
+                            .changed()
+                        });
+                        commit |= setting_row(ui, tr("Receiver callsign"), |ui| {
+                            callsign_field(ui, &mut self.preferences.pskr_callsign, f32::INFINITY)
+                                .lost_focus()
+                        });
+                        commit |= setting_row(ui, tr("Receiver grid"), |ui| {
+                            grid_field(ui, &mut self.preferences.pskr_locator, f32::INFINITY)
+                                .lost_focus()
+                        });
+                        commit |= setting_row(ui, tr("Antenna info"), |ui| {
+                            text_field(ui, &mut self.preferences.pskr_antenna)
+                        });
+                        commit |= setting_row(ui, tr("Host"), |ui| {
+                            text_field(ui, &mut self.preferences.pskr_host)
+                        });
+                        commit |= setting_row(ui, tr("Port"), |ui| {
+                            text_field(ui, &mut self.preferences.pskr_port)
+                        });
+                        commit |= setting_row(ui, tr("Interval (sec)"), |ui| {
+                            text_field(ui, &mut self.preferences.pskr_interval_sec)
+                        });
+                        commit |= setting_row(ui, tr("Fallback dial (MHz)"), |ui| {
+                            text_field(ui, &mut self.preferences.pskr_fallback_freq_mhz)
+                        });
+                    });
+                });
+                let st = self.pskr.status();
+                let vctx = ui.ctx().clone();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}  |  {}: {}  |  {}: {}",
+                            tr("Pending"),
+                            st.pending_count,
+                            tr("Uploaded"),
+                            st.uploaded_count,
+                            tr("Last upload"),
+                            if st.last_upload_utc.is_empty() {
+                                "—"
+                            } else {
+                                &st.last_upload_utc
+                            }
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                    let flushing = self.flex_ui.pskr_flush_rx.is_some();
+                    if ui
+                        .add_enabled(
+                            self.preferences.pskr_enabled && !flushing && st.pending_count > 0,
+                            egui::Button::new(if flushing {
+                                tr("Uploading…")
+                            } else {
+                                tr("Flush now")
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.trigger_pskr_flush(&vctx);
+                    }
+                });
+                if !st.last_error.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&st.last_error)
+                                .small()
+                                .color(ui.visuals().error_fg_color),
+                        )
+                        .wrap(),
+                    );
+                }
             }
             SettingsTab::Compare => {
                 section_heading(ui, tr("Compare"));
@@ -430,6 +722,12 @@ impl Ft8rsApp {
                             egui::Checkbox::without_text(&mut self.preferences.hide_hash),
                         )
                         .changed()
+                    });
+                    setting_row(ui, tr("Show country (DXCC)"), |ui| {
+                        ui.add(egui::Checkbox::without_text(
+                            &mut self.preferences.show_country,
+                        ));
+                        false
                     });
                     for (label, enabled) in [
                         (
